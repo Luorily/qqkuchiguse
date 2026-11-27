@@ -1,17 +1,18 @@
-name: Build APK
+name: Build & Release APK
 
 on:
   push:
     branches: [main]
+    tags: ["v*"]
   workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      # versionCode 现在是 app/build.gradle.kts 里的 VERSION_CODE 常量，跟历史长度无关。
-      # 但 versionName 里的分支名和提交数还要读 git（`git rev-list --count HEAD` 在浅克隆
-      # 下只数到 1），所以完整历史仍然要留着 —— 少了它只影响 versionName 的可读性。
       - uses: actions/checkout@v5
         with:
           fetch-depth: 0
@@ -21,14 +22,10 @@ jobs:
           distribution: temurin
           java-version: "21"
 
-      # 直接用 runner 预装的 Android SDK：libxposed 102 要求 compileSdk 37，
-      # 自带的 2024 版 cmdline-tools 解析不到 platforms;android-37（会报
-      # "Failed to find package"）。runner 镜像里已有 37，省一次下载也更稳。
       - name: Verify Android SDK
         run: |
           echo "ANDROID_HOME=$ANDROID_HOME"
           ls -1 "$ANDROID_HOME/platforms" || true
-          # aapt2 / d8 都来自 build-tools，缺了就早点报错，别等 Gradle 抛一串看不懂的
           BT=$(ls -1d "$ANDROID_HOME"/build-tools/* 2>/dev/null | sort -V | tail -1)
           if [ -z "$BT" ]; then echo "no build-tools found"; exit 1; fi
           echo "build-tools=$BT"
@@ -43,10 +40,6 @@ jobs:
           key: gradle-${{ runner.os }}-${{ hashFiles('**/*.gradle.kts') }}
           restore-keys: gradle-${{ runner.os }}
 
-      # Signing secrets are injected via Actions secrets; no plaintext keystore
-      # in the repo. Without them the build falls back to the debug key, whose
-      # fingerprint changes on every runner -> in-place upgrades break and
-      # LSPosed's "trusted signer" state is lost.
       - name: Provide signing config
         env:
           KEYSTORE_B64: ${{ secrets.KEYSTORE_B64 }}
@@ -55,7 +48,7 @@ jobs:
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
           if [ -z "$KEYSTORE_B64" ]; then
-            echo "::warning::No signing secrets configured - building with the ephemeral debug key."
+            echo "::notice::No custom signing secrets configured - building with fallback debug key."
             exit 0
           fi
           mkdir -p keystore
@@ -67,30 +60,70 @@ jobs:
           keyPassword=$KEY_PASSWORD
           EOF
 
-      # 一次调用出两个 flavor：共用同一个 Gradle daemon 和 configuration 阶段，
-      # 比两次 --no-daemon 少一次 JVM 启动 + 一次配置。
       - name: Run unit tests and build release APKs
         run: |
           export ANDROID_HOME="${ANDROID_HOME:-$HOME/android-sdk}"
           export ANDROID_SDK_ROOT="$ANDROID_HOME"
           ./gradlew :app:testLegacyDebugUnitTest :app:assembleLegacyRelease :app:assembleModernRelease
 
-      - name: Upload Legacy APK
-        uses: actions/upload-artifact@v4
-        with:
-          name: qq-kuchiguse-legacy-release
-          path: app/build/outputs/apk/legacy/release/app-legacy-release.apk
+      - name: Prepare release artifacts and SHA-256 checksums
+        run: |
+          LABEL="${GITHUB_REF_NAME}"
+          mkdir -p dist
+          cp app/build/outputs/apk/modern/release/app-modern-release.apk "dist/qqkuchiguse-${LABEL}-modern-release.apk"
+          cp app/build/outputs/apk/legacy/release/app-legacy-release.apk "dist/qqkuchiguse-${LABEL}-legacy-release.apk"
+          (cd dist && sha256sum *.apk > SHA256SUMS.txt)
+          ls -lh dist/
 
-      - name: Upload Modern APK
+      - name: Upload Modern APK Artifact
         uses: actions/upload-artifact@v4
         with:
           name: qq-kuchiguse-modern-release
           path: app/build/outputs/apk/modern/release/app-modern-release.apk
 
+      - name: Upload Legacy APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: qq-kuchiguse-legacy-release
+          path: app/build/outputs/apk/legacy/release/app-legacy-release.apk
+
+      - name: Publish GitHub Release on version tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          VER="${TAG#v}"
+          awk -v ver="$VER" '
+            $0 ~ "^## \\[" ver "\\]" { flag=1; next }
+            /^## \[/ && flag { exit }
+            flag { print }
+          ' CHANGELOG.md > dist/RELEASE_NOTES.md
+          if [ ! -s dist/RELEASE_NOTES.md ]; then
+            echo "Release ${TAG}" > dist/RELEASE_NOTES.md
+          fi
+          cat >> dist/RELEASE_NOTES.md <<EOF
+
+          ---
+          ### 安装包说明
+          - **\`qqkuchiguse-${TAG}-modern-release.apk\`（推荐）**：适用于 Android 8.0+ 及支持 \`libxposed API 101\` 的现代 LSPosed 框架。
+          - **\`qqkuchiguse-${TAG}-legacy-release.apk\`（兼容）**：适用于 Android 7.0+ 及经典 \`Xposed API 82\` 环境。
+          - 校验值详见附件 \`SHA256SUMS.txt\`。
+          EOF
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/*.apk dist/SHA256SUMS.txt --clobber
+            gh release edit "$TAG" --title "qqkuchiguse ${TAG}" --notes-file dist/RELEASE_NOTES.md
+          else
+            gh release create "$TAG" dist/*.apk dist/SHA256SUMS.txt \
+              --title "qqkuchiguse ${TAG}" \
+              --notes-file dist/RELEASE_NOTES.md
+          fi
+
       - name: Build summary
         run: |
-          echo "## Kuchiguse" >> "$GITHUB_STEP_SUMMARY"
+          echo "## Kuchiguse (${GITHUB_REF_NAME})" >> "$GITHUB_STEP_SUMMARY"
           echo "" >> "$GITHUB_STEP_SUMMARY"
-          echo "Package name: io.github.fnyoat.qqkuchiguse" >> "$GITHUB_STEP_SUMMARY"
-          echo "" >> "$GITHUB_STEP_SUMMARY"
-          echo "Install the APK, then enable the module in LSPosed and pick the package above." >> "$GITHUB_STEP_SUMMARY"
+          echo '```text' >> "$GITHUB_STEP_SUMMARY"
+          cat dist/SHA256SUMS.txt >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"

@@ -58,7 +58,7 @@ android {
         // 表现为 release 被 bot 反复打成 draft。
         // 想追溯构建来源，gitBranch() / gitCommitCount() 保留在下面供 BuildConfig 调试用。
         // About 面板会把 versionName 和 versionCode 一起显示出来。
-        versionName = "1.0"
+        versionName = "1.1.0"
     }
 
     // BuildConfig 里要带 versionName：关于页在 QQ 进程里读不到模块的 PackageInfo
