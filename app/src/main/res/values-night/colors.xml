@@ -1,15 +1,18 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
 
-    <color name="bg">#121212</color>
-    <color name="card">#1E1E20</color>
-    <color name="text_primary">#E6E6E6</color>
-    <color name="text_secondary">#9E9E9E</color>
+    <color name="bg">#111214</color>
+    <color name="card">#1C1D21</color>
+    <color name="surface_subtle">#26282E</color>
+    <color name="border_subtle">#1FFFFFFF</color>
+    <color name="text_primary">#F0F1F5</color>
+    <color name="text_secondary">#9499A3</color>
     <color name="accent">#7D87FF</color>
-    <color name="accent_wash">#337D87FF</color>
+    <color name="accent_wash">#2E7D87FF</color>
     <color name="ok">#4ADE80</color>
-    <color name="ok_wash">#334ADE80</color>
-    <color name="divider">#FFFFFF1F</color>
+    <color name="ok_wash">#264ADE80</color>
+    <color name="divider">#1AFFFFFF</color>
     <color name="danger">#EF5350</color>
+    <color name="danger_wash">#26EF5350</color>
 
 </resources>

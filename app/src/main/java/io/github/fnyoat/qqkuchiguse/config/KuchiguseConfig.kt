@@ -47,6 +47,25 @@ data class Replacement(
 enum class Scope { PER_SENTENCE, WHOLE_MESSAGE }
 
 /**
+ * 句末已有其他语气词（如「啊、呢、吧、吗、呀」等）时的后缀处理策略。
+ *
+ * - [OFF] 关闭此规则：照常在句末语气词后面追加口癖（如「你在干嘛呢喵？」）。
+ * - [SKIP] 不处理跳过：句末已有语气词时不加后缀口癖，保留原句情绪（如「你在干嘛呢？」）。
+ * - [REPLACE] 替换为口癖：将句末语气词替换为抽中的后缀口癖（如「你在干嘛呢？」→「你在干嘛喵？」）。
+ */
+enum class TailParticleMode {
+    OFF,
+    SKIP,
+    REPLACE,
+    ;
+
+    companion object {
+        fun fromJson(raw: String?): TailParticleMode? =
+            entries.firstOrNull { it.name.equals(raw, ignoreCase = true) }
+    }
+}
+
+/**
  * 盘古之白：汉字和西文相接时补一个空格，管多大范围。
  *
  * - [OFF] 不补。
@@ -159,6 +178,20 @@ data class KuchiguseConfig(
      * 而整条收尾只能有一个符号，与其猜用户想要哪个，不如让用户自己二选一。
      */
     val affixTailTilde: Boolean = false,
+    /**
+     * 句末已有其他语气词时的处理方式，见 [TailParticleMode]。默认 [TailParticleMode.SKIP]，
+     * 避免日常聊天里出现「你在干嘛呢喵？」「好累啊喵！」这类语气叠加。
+     */
+    val tailParticleMode: TailParticleMode = TailParticleMode.SKIP,
+    /**
+     * 句末语气词词表（支持单字如「啊、呢、吧」及多字如「的说、来着」）。
+     */
+    val tailParticles: List<String> = DEFAULT_TAIL_PARTICLES,
+    /**
+     * 句末语气词防误伤保护词表：以这些固定词收尾时（如「网吧、酒吧、干嘛、拿捏」），
+     * 末尾字属于词义本身而非语气助词，不触发跳过或替换（防止「干嘛」变成「干喵」）。
+     */
+    val tailProtectedWords: List<String> = DEFAULT_TAIL_PROTECTED_WORDS,
     val replacements: List<Replacement> = listOf(Replacement("怎么", "怎喵")),
     val ignoreUrl: Boolean = true,
     val ignoreEmoji: Boolean = true,
@@ -410,6 +443,9 @@ data class KuchiguseConfig(
             .put("botChinesePeriod", botChinesePeriod)
             .put("lineEndsSentence", lineEndsSentence)
             .put("affixTailTilde", affixTailTilde)
+            .put("tailParticleMode", tailParticleMode.name.lowercase())
+            .put("tailParticles", JSONArray().apply { tailParticles.forEach { put(it) } })
+            .put("tailProtectedWords", JSONArray().apply { tailProtectedWords.forEach { put(it) } })
             .put("replacements", replacementsArr)
             .put("ignoreUrl", ignoreUrl)
             .put("ignoreEmoji", ignoreEmoji)
@@ -435,6 +471,19 @@ data class KuchiguseConfig(
     }
 
     companion object {
+        /** 默认句末语气词列表。涵盖现代汉语常见句末助词与网络聊天高频语气词。 */
+        val DEFAULT_TAIL_PARTICLES: List<String> = listOf(
+            "啊", "呀", "呢", "吧", "吗", "嘛", "啦", "哦", "喔", "噢",
+            "哟", "呐", "哇", "嘞", "咯", "喽", "呗", "捏", "哒", "吖",
+            "诶", "欸", "唉", "哼", "咦", "耶",
+        )
+
+        /** 默认防误伤固定词：末尾字虽与语气词同形，但属于实词词素，不应被替换或误判。 */
+        val DEFAULT_TAIL_PROTECTED_WORDS: List<String> = listOf(
+            "网吧", "酒吧", "贴吧", "唱吧", "水吧", "清吧", "氧吧", "书吧", "茶吧", "迪吧", "帝吧",
+            "干嘛", "干吗", "喇嘛", "唢呐", "毛呢", "拿捏", "揉捏", "爪哇", "哗啦", "呼啦", "咔哒",
+        )
+
         /**
          * 读分类型配置。表里没有这一类时，用旧的那几个全局字段给它铺一份。
          *
@@ -518,12 +567,26 @@ data class KuchiguseConfig(
                 } ?: emptyList()).ifEmpty {
                     parseArray("tics").map { AffixItem(AffixKind.SUFFIX, it, 100) }
                 }
-                val replacements = (o.optJSONArray("replacements")?.let { a ->
-                    (0 until a.length()).mapNotNull { idx ->
-                        a.optJSONObject(idx)?.let { Replacement.fromJson(it) }
-                    }
-                } ?: emptyList()).ifEmpty {
+                val replacements = if (o.has("replacements")) {
+                    o.optJSONArray("replacements")?.let { a ->
+                        (0 until a.length()).mapNotNull { idx ->
+                            a.optJSONObject(idx)?.let { Replacement.fromJson(it) }
+                        }
+                    } ?: emptyList()
+                } else {
                     listOf(Replacement("怎么", "怎喵"))
+                }
+                val tailParticleMode = TailParticleMode.fromJson(o.optString("tailParticleMode", ""))
+                    ?: TailParticleMode.SKIP
+                val tailParticles = if (o.has("tailParticles")) {
+                    parseArray("tailParticles").map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+                } else {
+                    DEFAULT_TAIL_PARTICLES
+                }
+                val tailProtectedWords = if (o.has("tailProtectedWords")) {
+                    parseArray("tailProtectedWords").map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+                } else {
+                    DEFAULT_TAIL_PROTECTED_WORDS
                 }
                 // 单聊、群聊各有一份「生效哪份名单」的选择，另一份照存不误。
                 // 旧的 listMode / sessionWhitelist / sessionBlacklist / *ChatsOff 都不迁移：
@@ -575,6 +638,9 @@ data class KuchiguseConfig(
                     botChinesePeriod = o.optBoolean("botChinesePeriod", false),
                     lineEndsSentence = o.optBoolean("lineEndsSentence", false),
                     affixTailTilde = o.optBoolean("affixTailTilde", false),
+                    tailParticleMode = tailParticleMode,
+                    tailParticles = tailParticles,
+                    tailProtectedWords = tailProtectedWords,
                     replacements = replacements,
                     ignoreUrl = o.optBoolean("ignoreUrl", true),
                     ignoreEmoji = o.optBoolean("ignoreEmoji", true),

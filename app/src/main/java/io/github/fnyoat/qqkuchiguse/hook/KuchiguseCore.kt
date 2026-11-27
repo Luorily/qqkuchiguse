@@ -474,8 +474,10 @@ object KuchiguseCore {
         FloatController.onAppResumed(hostApp ?: return)
     }
 
-    fun onHostActivityResumed(activity: android.app.Activity) =
+    fun onHostActivityResumed(activity: android.app.Activity) {
         FloatController.onHostActivityResumed(activity)
+        QqSettingsInjector.onHostActivityResumed(activity)
+    }
 
     /** ChatPie 构造。归属交给 [onChatPieTouched]。 */
     fun onChatPieCreated(pie: Any?) = onChatPieTouched(pie)

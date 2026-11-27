@@ -595,20 +595,7 @@ object FloatController {
                     return@setOnClickListener
                 }
                 Log.i(TAG, "open settings: starting SettingsActivity from ${ctx.javaClass.name}")
-                // 必须显式写模块包名：`Intent(ctx, SettingsActivity::class.java)` 给的是
-                // 相对类名，系统会拿当前包（QQ）去解析，解析不到就 START_ABORTED
-                // （logcat: aInfo is null / result code=-92），表现就是点了完全没反应。
-                // 包名写 QQ、类名写我们：这样 ActProxy 的 getActivityInfo 代理会被命中，
-                // 返回伪造的 ActivityInfo，系统才认得这个组件。写模块包名则查不到，
-                // MIUI 也会当成跨包启动拦掉。
-                ctx.startActivity(
-                    android.content.Intent()
-                        .setClassName(
-                            ConfigBridge.HOST_PACKAGE,
-                            SettingsActivity::class.java.name,
-                        )
-                        .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK),
-                )
+                ActProxy.launchSettings(ctx)
             } catch (t: Throwable) {
                 Log.e(TAG, "open settings failed", t)
                 try {

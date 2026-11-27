@@ -69,11 +69,11 @@ jobs:
 
       # 一次调用出两个 flavor：共用同一个 Gradle daemon 和 configuration 阶段，
       # 比两次 --no-daemon 少一次 JVM 启动 + 一次配置。
-      - name: Build release APKs
+      - name: Run unit tests and build release APKs
         run: |
           export ANDROID_HOME="${ANDROID_HOME:-$HOME/android-sdk}"
           export ANDROID_SDK_ROOT="$ANDROID_HOME"
-          ./gradlew :app:assembleLegacyRelease :app:assembleModernRelease
+          ./gradlew :app:testLegacyDebugUnitTest :app:assembleLegacyRelease :app:assembleModernRelease
 
       - name: Upload Legacy APK
         uses: actions/upload-artifact@v4

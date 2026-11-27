@@ -6,12 +6,14 @@
 package io.github.fnyoat.qqkuchiguse
 
 import android.app.Application
+import android.content.Context
 import android.content.Intent
 import android.os.Bundle
 import android.util.Log
 import io.github.fnyoat.qqkuchiguse.config.ConfigBridge
 import io.github.fnyoat.qqkuchiguse.hook.KuchiguseCore
 import io.github.fnyoat.qqkuchiguse.hook.KuchiguseCore.TAG
+import io.github.fnyoat.qqkuchiguse.hook.QqSettingsInjector
 import io.github.fnyoat.qqkuchiguse.hook.Reflect
 import io.github.libxposed.api.XposedInterface
 import io.github.libxposed.api.XposedModule
@@ -159,11 +161,43 @@ class KuchiguseModuleEntry : XposedModule() {
             Log.i(TAG, "sendMsg hooked in ${KuchiguseCore.processName}")
 
             if (isMain) {
+                hookQqSettingsEntry(loader)
                 hookChatLifecycle(loader)
             }
         } catch (t: Throwable) {
             // Do not crash the host QQ process when the hook fails.
             Log.e(TAG, "hook install failed", t)
+        }
+    }
+
+    private fun hookQqSettingsEntry(loader: ClassLoader) {
+        try {
+            val methods = QqSettingsInjector.findConfigProviderMethods(loader)
+            for (m in methods) {
+                installHook(m, object : XposedInterface.Hooker {
+                    override fun intercept(chain: XposedInterface.Chain): Any? {
+                        val original = chain.proceed()
+                        val ctx = chain.args.getOrNull(0) as? Context
+                        return QqSettingsInjector.onConfigProviderBuilt(
+                            context = ctx,
+                            originalResult = original,
+                            loader = loader,
+                            installClickHook = { clickMethod, handler ->
+                                installHook(clickMethod, object : XposedInterface.Hooker {
+                                    override fun intercept(clickChain: XposedInterface.Chain): Any? {
+                                        if (handler(clickChain.thisObject)) {
+                                            return null
+                                        }
+                                        return clickChain.proceed()
+                                    }
+                                }, "${clickMethod.declaringClass.simpleName}.${clickMethod.name} -> setting click")
+                            },
+                        )
+                    }
+                }, "${m.declaringClass.simpleName}.${m.name} -> QQ settings entry")
+            }
+        } catch (t: Throwable) {
+            Log.w(TAG, "hookQqSettingsEntry failed: ${t.message}", t)
         }
     }
 

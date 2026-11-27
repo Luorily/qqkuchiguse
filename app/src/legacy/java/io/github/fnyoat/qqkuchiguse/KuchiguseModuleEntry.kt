@@ -6,6 +6,9 @@
 package io.github.fnyoat.qqkuchiguse
 
 import android.app.Application
+import android.content.Context
+import android.content.Intent
+import android.os.Bundle
 import android.util.Log
 import de.robv.android.xposed.XC_MethodHook
 import de.robv.android.xposed.XposedBridge
@@ -14,6 +17,7 @@ import de.robv.android.xposed.callbacks.XC_LoadPackage
 import io.github.fnyoat.qqkuchiguse.config.ConfigBridge
 import io.github.fnyoat.qqkuchiguse.hook.KuchiguseCore
 import io.github.fnyoat.qqkuchiguse.hook.KuchiguseCore.TAG
+import io.github.fnyoat.qqkuchiguse.hook.QqSettingsInjector
 import io.github.fnyoat.qqkuchiguse.hook.Reflect
 import java.lang.reflect.Method
 
@@ -93,6 +97,12 @@ class KuchiguseModuleEntry : de.robv.android.xposed.IXposedHookLoadPackage {
                             startupDone = true
                         }
                         KuchiguseCore.bind(app, KuchiguseCore.processName)
+                        if (KuchiguseCore.processName == ConfigBridge.HOST_PACKAGE) {
+                            hostLoader?.let { ActProxy.install(app, it) }
+                            hookActivityTakeover()
+                        } else {
+                            Log.i(TAG, "skip ActProxy in ${KuchiguseCore.processName}")
+                        }
                         try {
                             val cfg = ConfigBridge.loadIntoCache(app)
                             Log.i(
@@ -164,11 +174,76 @@ class KuchiguseModuleEntry : de.robv.android.xposed.IXposedHookLoadPackage {
             Log.i(TAG, "sendMsg hooked in ${KuchiguseCore.processName}")
 
             if (isMain) {
+                hookQqSettingsEntry(loader)
                 hookChatLifecycle(loader)
             }
         } catch (t: Throwable) {
             // Do not crash the host QQ process when the hook fails.
             Log.e(TAG, "hook install failed", t)
+        }
+    }
+
+    private fun hookActivityTakeover() {
+        try {
+            val m = Class.forName("android.app.Instrumentation").getDeclaredMethod(
+                "newActivity", ClassLoader::class.java, String::class.java, Intent::class.java,
+            )
+            XposedBridge.hookMethod(m, object : XC_MethodHook() {
+                override fun beforeHookedMethod(param: MethodHookParam) {
+                    val className = param.args.getOrNull(1) as? String
+                    if (ActProxy.isProxyActivity(className)) {
+                        val a = ActProxy.takeOverActivity(className, RuntimeException("stub"))
+                        if (a != null) param.result = a
+                    }
+                }
+            })
+            Log.i(TAG, "activity takeover hook installed")
+        } catch (t: Throwable) {
+            Log.w(TAG, "activity takeover hook failed: ${t.message}", t)
+        }
+        try {
+            val m = Class.forName("android.app.Instrumentation").getDeclaredMethod(
+                "callActivityOnCreate", android.app.Activity::class.java, Bundle::class.java,
+            )
+            XposedBridge.hookMethod(m, object : XC_MethodHook() {
+                override fun beforeHookedMethod(param: MethodHookParam) {
+                    val activity = param.args.getOrNull(0) as? android.app.Activity
+                    if (activity != null) ActProxy.onProxyActivityCreating(activity)
+                }
+            })
+            Log.i(TAG, "activity resource inject hook installed")
+        } catch (t: Throwable) {
+            Log.w(TAG, "activity resource inject hook failed: ${t.message}", t)
+        }
+    }
+
+    private fun hookQqSettingsEntry(loader: ClassLoader) {
+        try {
+            val methods = QqSettingsInjector.findConfigProviderMethods(loader)
+            for (m in methods) {
+                XposedBridge.hookMethod(m, object : XC_MethodHook() {
+                    override fun afterHookedMethod(param: MethodHookParam) {
+                        val ctx = param.args.getOrNull(0) as? Context
+                        param.result = QqSettingsInjector.onConfigProviderBuilt(
+                            context = ctx,
+                            originalResult = param.result,
+                            loader = loader,
+                            installClickHook = { clickMethod, handler ->
+                                XposedBridge.hookMethod(clickMethod, object : XC_MethodHook() {
+                                    override fun beforeHookedMethod(clickParam: MethodHookParam) {
+                                        if (handler(clickParam.thisObject)) {
+                                            clickParam.result = null
+                                        }
+                                    }
+                                })
+                            },
+                        )
+                    }
+                })
+                Log.i(TAG, "hooked QQ setting provider: ${m.declaringClass.name}.${m.name}")
+            }
+        } catch (t: Throwable) {
+            Log.w(TAG, "hookQqSettingsEntry failed: ${t.message}", t)
         }
     }
 

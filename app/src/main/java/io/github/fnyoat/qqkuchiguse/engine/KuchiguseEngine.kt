@@ -11,6 +11,7 @@ import io.github.fnyoat.qqkuchiguse.config.CaptionKind
 import io.github.fnyoat.qqkuchiguse.config.KuchiguseConfig
 import io.github.fnyoat.qqkuchiguse.config.PanguMode
 import io.github.fnyoat.qqkuchiguse.config.Scope
+import io.github.fnyoat.qqkuchiguse.config.TailParticleMode
 import io.github.fnyoat.qqkuchiguse.util.MathExprEvaluator
 import kotlin.random.Random
 import kotlin.math.roundToInt
@@ -344,15 +345,17 @@ object KuchiguseEngine {
      */
     private fun classifyChunks(chunks: List<String>, cfg: KuchiguseConfig): List<ChunkPlan> {
         val plans = ArrayList<ChunkPlan>(chunks.size)
+        val hasPrefix = hasKind(cfg.affixes, AffixKind.PREFIX)
         for (raw in chunks) {
             val text = raw.trim()
             val forced = cfg.antithesisEnabled && isCoupletLike(text)
-            val ignored = !forced && isIgnorable(text, cfg)
+            val blockedByParticle = !hasPrefix && isSuffixBlockedByParticle(text, cfg)
+            val ignored = (!forced && isIgnorable(text, cfg)) || blockedByParticle
             plans.add(
                 ChunkPlan(
                     raw = raw,
                     text = text,
-                    forced = forced,
+                    forced = forced && !blockedByParticle,
                     ignored = ignored,
                     dots = 0.0,
                     operable = !forced && !ignored && !isPunctPlaceholder(text),
@@ -472,11 +475,12 @@ object KuchiguseEngine {
     private fun isPunctPlaceholder(s: String): Boolean {
         val t = s.trim()
         if (t.isEmpty()) return true
-        // 字符集逐字照抄设计时的集合，一字不多——扩成区间会把全角字母数字（Ａ、０）也判成纯标点。
-        // 判断用 when（跳转表）而非 `c in "..."`（String.contains(Char)，每字符扫一遍字面量）。
+        // 字符集逐字枚举——扩成区间会把全角字母数字（Ａ、０）也判成纯标点。
+        // 含半角 ? ! ~ . , ; 与全角 ～，防止纯「???」「!!!」「~~~」被贴上口癖。
         for (c in t) {
             val ok = when (c) {
-                '。', '！', '？', '…', '（', '）', ' ', '「', '」', '、', '，', '；' -> true
+                '。', '！', '？', '…', '（', '）', ' ', '「', '」', '、', '，', '；',
+                '!', '?', '~', '～', '.', '．', ',', ';' -> true
                 else -> false
             }
             if (!ok) return false
@@ -484,10 +488,10 @@ object KuchiguseEngine {
         return true
     }
 
-    // 句尾标点字符表，与原来正则 `[。！？…，（）.．]+[ \t]*$` 里的字符集逐字一致
-    // （注意含半角 `.`，全角 `．` 也在内）。判断用 when（跳转表）而非 `c in "..."`。
+    // 句尾标点字符表：含全角与常见半角句末标点（! ? ~ ～ ; 等），使「你在干嘛呢?」「好呀~」
+    // 的后缀口癖与句末语气词判定都能准确落在标点之前。
     private fun isTrailingPunct(c: Char): Boolean = when (c) {
-        '。', '！', '？', '…', '（', '）', '，', '.', '．' -> true
+        '。', '！', '？', '…', '（', '）', '，', '；', '.', '．', '!', '?', '~', '～', ';' -> true
         else -> false
     }
 
@@ -720,13 +724,9 @@ object KuchiguseEngine {
         cfg: KuchiguseConfig,
         tailTilde: Boolean,
     ): String {
-        var s = applyReplacements(sentence, cfg)
-        // 句尾标点/emoji/正文三者都只和 s 有关，算一次往下传。
-        val trail = trailingPunctFast(s)
-        val bodyWithEmoji = s.removeSuffix(trail)
-        val emojiTail = trailingEmojiRun(bodyWithEmoji)
-        val body = bodyWithEmoji.removeSuffix(emojiTail)
-        if (alreadyGlued(s, body, cfg)) return s
+        val s = applyReplacements(sentence, cfg)
+        val (core, decor) = stripTrailingDecor(s)
+        if (alreadyGlued(s, core, cfg)) return s
         if (affix.kind == AffixKind.PREFIX) {
             // 句首就是链接或密钥的话，前缀贴上去等于改写了它，这个句子放弃。
             if (startsProtected(s, cfg)) return s
@@ -740,17 +740,122 @@ object KuchiguseEngine {
             // 前缀在句首，「紧跟口癖」没意义，所以波浪号落在句尾。
             return if (tailTilde) glued + TAIL_TILDE else glued
         }
-        // 同理：句末正好是链接或密钥，后缀不能贴上去。
-        if (endsProtected(body, cfg)) return s
+        // 句末正好是链接或密钥，后缀不能贴上去。
+        if (endsProtected(core, cfg)) return s
+
+        // 句末语气词处理（如「你在干嘛呢？」「好累啊~」）。
+        val targetBody = when (cfg.tailParticleMode) {
+            TailParticleMode.OFF -> core
+            TailParticleMode.SKIP -> {
+                if (matchTailParticle(core, cfg) != null) return s
+                core
+            }
+            TailParticleMode.REPLACE -> {
+                val match = matchTailParticle(core, cfg)
+                if (match == null) {
+                    core
+                } else {
+                    // 纯叹词（如单独一句「啊？」「唉」「哦」）剥掉语气词后没有主干，不强行替换成「喵？」
+                    if (match.stem.isEmpty() || endsProtected(match.stem, cfg)) return s
+                    if (alreadyGlued(s, match.stem, cfg)) {
+                        return match.stem + (if (tailTilde) TAIL_TILDE else "") + decor
+                    }
+                    match.stem
+                }
+            }
+        }
+
         // 波浪号紧跟口癖，也就是在句尾标点和 emoji 前面。用户自己敲的标点、表情留在原位。
         val glued = glueAffix(
-            body,
+            targetBody,
             affix.text,
             atEnd = true,
             spaceCjkLatin = cfg.panguMode != PanguMode.OFF,
             spaceLatinLatin = cfg.affixSpaceLatinLatin,
         )
-        return glued + (if (tailTilde) TAIL_TILDE else "") + emojiTail + trail
+        return glued + (if (tailTilde) TAIL_TILDE else "") + decor
+    }
+
+    /**
+     * 剥离句末连续交替出现的标点与 emoji（如 `？😂`、`😂~`、`！！`），返回 `(句干, 尾部装饰)`。
+     * 确保无论是「呢？😂」还是「呢😂？」都能准确剥到「呢」字上，后缀口癖也始终落在标点与表情之前。
+     */
+    fun stripTrailingDecor(s: String): Pair<String, String> {
+        var cur = s
+        while (cur.isNotEmpty()) {
+            val punct = trailingPunctFast(cur)
+            if (punct.isNotEmpty()) {
+                cur = cur.substring(0, cur.length - punct.length)
+                continue
+            }
+            val emoji = trailingEmojiRun(cur)
+            if (emoji.isNotEmpty()) {
+                cur = cur.substring(0, cur.length - emoji.length)
+                continue
+            }
+            break
+        }
+        return cur to s.substring(cur.length)
+    }
+
+    /** 句末语气词匹配结果：[stem] 为去掉句末语气词后的句干，[particleSpan] 为被剥离的语气词片段。 */
+    data class TailParticleMatch(val stem: String, val particleSpan: String)
+
+    /**
+     * 识别 [core]（已剥去句尾标点与 emoji 的句干）是否以配置的语气词收尾。
+     *
+     * - 按长度优先匹配最长的语气词（如同时配了「的说」与「说」，优先命中「的说」）；
+     * - 若命中单字语气词，连带剥离紧邻的叠字（如「好啊啊啊」→ 句干「好」+ 语气词「啊啊啊」）；
+     * - 若 [core] 以 [KuchiguseConfig.tailProtectedWords] 中的保护词收尾（如「网吧」「酒吧」「干嘛」），
+     *   且保护词长于语气词，则视为固定实词，返回 null 不触发语气词规则。
+     */
+    fun matchTailParticle(core: String, cfg: KuchiguseConfig): TailParticleMatch? {
+        if (cfg.tailParticleMode == TailParticleMode.OFF) return null
+        if (core.isEmpty() || cfg.tailParticles.isEmpty()) return null
+        var matched: String? = null
+        val particles = cfg.tailParticles
+        for (i in particles.indices) {
+            val p = particles[i]
+            if (p.isEmpty() || !core.endsWith(p)) continue
+            if (matched == null || p.length > matched.length) {
+                matched = p
+            }
+        }
+        val p = matched ?: return null
+
+        val protectedWords = cfg.tailProtectedWords
+        for (i in protectedWords.indices) {
+            val w = protectedWords[i]
+            if (w.length > p.length && core.endsWith(w)) {
+                return null
+            }
+        }
+
+        var stemEnd = core.length - p.length
+        if (p.length == 1) {
+            val ch = p[0]
+            while (stemEnd > 0 && core[stemEnd - 1] == ch) {
+                stemEnd--
+            }
+        }
+        return TailParticleMatch(
+            stem = core.substring(0, stemEnd),
+            particleSpan = core.substring(stemEnd),
+        )
+    }
+
+    /** 该分句在纯后缀配置下是否会因句末语气词规则而放弃贴口癖（用于分类阶段不抢占保底名额）。 */
+    private fun isSuffixBlockedByParticle(trimmedSentence: String, cfg: KuchiguseConfig): Boolean {
+        if (cfg.tailParticleMode == TailParticleMode.OFF || trimmedSentence.isEmpty()) return false
+        val s = applyReplacements(trimmedSentence, cfg)
+        val (core, _) = stripTrailingDecor(s)
+        if (core.isEmpty() || alreadyGlued(s, core, cfg)) return false
+        val match = matchTailParticle(core, cfg) ?: return false
+        return when (cfg.tailParticleMode) {
+            TailParticleMode.SKIP -> true
+            TailParticleMode.REPLACE -> match.stem.isEmpty() || endsProtected(match.stem, cfg)
+            TailParticleMode.OFF -> false
+        }
     }
 
     fun trailingEmojiRun(text: String): String {
@@ -1402,7 +1507,8 @@ object KuchiguseEngine {
                 val hit = forced
                 val affix = pickPreview(hit)
                 val result = rewriteSentence(plan.raw, affix, cfg, tailTilde = tilde && i == tildeAt)
-                ChunkPreview(plan.raw, if (forced) 1.0 else poolProb, forced, false, hit, result, affix)
+                val effectiveHit = hit && result != plan.raw
+                ChunkPreview(plan.raw, if (forced) 1.0 else if (plan.ignored) 0.0 else poolProb, forced, plan.ignored, effectiveHit, result, if (effectiveHit) affix else null)
             }
         }
         return finishPlans(classified, cfg, poolProb).mapIndexed { i, plan ->
@@ -1411,7 +1517,8 @@ object KuchiguseEngine {
             val hit = shouldProcess(plan)
             val affix = pickPreview(hit)
             val result = rewriteSentence(plan.raw, affix, cfg, tailTilde = tilde && i == tildeAt)
-            ChunkPreview(plan.raw, prob, plan.forced, plan.ignored, hit, result, affix)
+            val effectiveHit = hit && result != plan.raw
+            ChunkPreview(plan.raw, prob, plan.forced, plan.ignored, effectiveHit, result, if (effectiveHit) affix else null)
         }
     }
 
