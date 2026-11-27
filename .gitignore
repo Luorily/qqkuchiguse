@@ -8,5 +8,8 @@ local.properties
 .cxx/
 
 # Signing secrets must never be committed.
+keystore/
 *.jks
+*.keystore
+*.p12
 signing.properties

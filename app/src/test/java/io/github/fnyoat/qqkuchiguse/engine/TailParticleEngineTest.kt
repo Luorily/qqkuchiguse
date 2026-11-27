@@ -44,14 +44,16 @@ class TailParticleEngineTest {
     fun skipMode_doesNotStealGuaranteedSlotFromNormalSentence() {
         val cfg = baseCfg.copy(
             tailParticleMode = TailParticleMode.SKIP,
-            probabilityExpr = "0.01",
-            maxLength = 4,
+            // 总概率池 100% 放行整条消息；把 maxLength 设极大令单句自然长度概率趋近 0，全靠 1 个保底名额命中
+            probabilityExpr = "1",
+            maxLength = 100_000,
+            lengthGradient = 2.0,
             stability = 0.0,
             stabilityMinGuaranteed = 1,
         )
-        // 第二句带「呢？」被跳过，保底名额应落到第一句上
-        val out = KuchiguseEngine.process("今天去上课了，你在干嘛呢？", cfg)
-        assertEquals("今天去上课了喵，你在干嘛呢？", out)
+        // 第二句虽然更长，但因带「呢？」被标记为不可操作，唯一的保底名额必定落到第一句上
+        val out = KuchiguseEngine.process("今天去上课了，你在学校里干嘛呢？", cfg)
+        assertEquals("今天去上课了喵，你在学校里干嘛呢？", out)
     }
 
     @Test
