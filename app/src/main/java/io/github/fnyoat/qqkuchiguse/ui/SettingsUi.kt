@@ -18,6 +18,7 @@ import android.graphics.PixelFormat
 import android.graphics.Typeface
 import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.LayerDrawable
 import android.graphics.drawable.StateListDrawable
 import android.os.Build
 import android.view.Gravity
@@ -233,6 +234,74 @@ object SettingsUi {
     fun isNight(ctx: Context): Boolean =
         (ctx.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
 
+    /**
+     * 动态解析宿主 QQ 当前主题（含简洁模式薄荷青、经典蓝、浅粉、星空紫及夜间模式）的主操作强调色。
+     * 供开关（Switch）、单选对勾（✓）、主按钮、选中标签与概率曲线统一调用，告别写死蓝色。
+     */
+    fun accentColor(ctx: Context): Int {
+        val fallback = color(ctx, R.color.accent)
+        if (ctx.packageName != ConfigBridge.HOST_PACKAGE) return fallback
+
+        val night = isNight(ctx)
+        val res = ctx.resources
+
+        // 1) 优先读取 QQ SkinEngine / QUI 品牌主色 Token（使用单参 getColorStateList 以触发 SkinEngine 拦截）
+        var tokenColor: Int? = null
+        for (name in arrayOf("qui_common_brand_standard", "qui_button_bg_primary_default", "skin_color_button_blue")) {
+            val id = runCatching { res.getIdentifier(name, "color", ConfigBridge.HOST_PACKAGE) }.getOrDefault(0)
+            if (id != 0) {
+                val c = runCatching {
+                    @Suppress("DEPRECATION")
+                    res.getColorStateList(id)?.defaultColor
+                }.getOrNull()
+                if (c != null && Color.alpha(c) >= 200) {
+                    tokenColor = c
+                    if (!isDefaultStaticBlue(c) && isChromatic(c, minSat = 0.15f)) {
+                        return normalizeBrandColor(c)
+                    }
+                    break
+                }
+            }
+        }
+
+        // 2) 若当前处于多彩简洁模式（如薄荷青、樱花粉、星空紫等，顶栏带明显色相），直接同步顶栏主题色相
+        val headerSample = resolveHostHeaderStyle(ctx, night).statusBarColor
+        if (isChromatic(headerSample, minSat = 0.18f)) {
+            return normalizeBrandColor(headerSample)
+        }
+
+        // 3) 纯白简洁模式或深色夜间模式回退至 QUI 品牌色或标准蓝
+        return tokenColor?.let { normalizeBrandColor(it) } ?: fallback
+    }
+
+    /** 根据当前动态主题主色生成的半透明柔和底色（用于次级按钮、标签高亮底色）。 */
+    fun accentWashColor(ctx: Context): Int {
+        val c = accentColor(ctx)
+        val alpha = if (isNight(ctx)) 0x2E else 0x1A
+        return Color.argb(alpha, Color.red(c), Color.green(c), Color.blue(c))
+    }
+
+    private fun isDefaultStaticBlue(c: Int): Boolean {
+        val rgb = c and 0x00FFFFFF
+        return rgb == 0x0099FF || rgb == 0x0066CC || rgb == 0x12B7F5
+    }
+
+    private fun isChromatic(c: Int, minSat: Float): Boolean {
+        val hsv = FloatArray(3)
+        Color.colorToHSV(c, hsv)
+        return hsv[1] >= minSat && hsv[2] >= 0.22f
+    }
+
+    private fun normalizeBrandColor(c: Int): Int {
+        val hsv = FloatArray(3)
+        Color.colorToHSV(c, hsv)
+        // 确保白色圆形滑块与按钮白字拥有清晰对比度
+        if (hsv[1] >= 0.15f) {
+            hsv[2] = hsv[2].coerceIn(0.52f, 0.88f)
+        }
+        return Color.HSVToColor(0xFF, hsv)
+    }
+
     /** 顶栏句柄，支持在二级子页面切换时动态改标题与返回行为。 */
     class QuiTopBarHolder(
         val view: View,
@@ -267,15 +336,24 @@ object SettingsUi {
         applyStatusBarPadding(activity, outer)
 
         val navRow = FrameLayout(activity).apply {
-            minimumHeight = dp(activity, 46)
-            setPadding(dp(activity, 6), 0, dp(activity, 12), 0)
+            minimumHeight = dp(activity, 42)
+            setPadding(dp(activity, 2), 0, dp(activity, 12), 0)
         }
 
         lateinit var holder: QuiTopBarHolder
 
         val backBox = FrameLayout(activity).apply {
             val iv = ImageView(activity).apply {
-                setImageDrawable(QuiChevronDrawable(activity, pointLeft = true, strokeColor = headerStyle.fgColor))
+                setImageDrawable(
+                    QuiChevronDrawable(
+                        context = activity,
+                        pointLeft = true,
+                        strokeColor = headerStyle.fgColor,
+                        widthDp = 9f,
+                        heightDp = 16.5f,
+                        strokeDp = 1.6f,
+                    ),
+                )
             }
             addView(iv, FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -285,20 +363,20 @@ object SettingsUi {
             background = pressableBg(
                 normalColor = Color.TRANSPARENT,
                 pressedColor = if (headerStyle.useDarkIcons) 0x14000000 else 0x22FFFFFF,
-                radiusPx = dp(activity, 20).toFloat(),
+                radiusPx = dp(activity, 19).toFloat(),
             )
             contentDescription = "返回"
             setOnClickListener { holder.onBackClick() }
         }
-        navRow.addView(backBox, FrameLayout.LayoutParams(dp(activity, 40), dp(activity, 40), Gravity.START or Gravity.CENTER_VERTICAL))
+        navRow.addView(backBox, FrameLayout.LayoutParams(dp(activity, 38), dp(activity, 38), Gravity.START or Gravity.CENTER_VERTICAL))
 
-        // 绝对居中的 17sp 标题（与截图顶部「设置」完全一致）
+        // 绝对居中的 17sp 标题（与 QQ 原生 QUISecNavBar 42dp 紧凑高度一致）
         val titleTv = TextView(activity).apply {
             text = initialTitle
             textSize = 17f
             gravity = Gravity.CENTER
             setTextColor(headerStyle.fgColor)
-            setPadding(dp(activity, 52), 0, dp(activity, 52), 0)
+            setPadding(dp(activity, 48), 0, dp(activity, 48), 0)
             isSingleLine = true
         }
         navRow.addView(titleTv, FrameLayout.LayoutParams(
@@ -311,7 +389,7 @@ object SettingsUi {
             text = actionText.orEmpty()
             textSize = 15f
             setTextColor(headerStyle.fgColor)
-            setPadding(dp(activity, 10), dp(activity, 6), dp(activity, 6), dp(activity, 6))
+            setPadding(dp(activity, 10), dp(activity, 4), dp(activity, 6), dp(activity, 4))
             visibility = if (actionText.isNullOrEmpty()) View.GONE else View.VISIBLE
             if (onAction != null) setOnClickListener { onAction() }
         }
@@ -323,7 +401,7 @@ object SettingsUi {
 
         outer.addView(navRow, FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
-            dp(activity, 46),
+            dp(activity, 42),
         ))
 
         holder = QuiTopBarHolder(outer, titleTv, actionTv, onBack)
@@ -406,22 +484,53 @@ object SettingsUi {
         }
     }
 
-    fun applyStatusBarPadding(activity: Activity, topBar: View) {
-        val fallbackInset = runCatching {
-            val id = activity.resources.getIdentifier("status_bar_height", "dimen", "android")
-            if (id != 0) activity.resources.getDimensionPixelSize(id) else 0
-        }.getOrDefault(0)
-        topBar.setPadding(topBar.paddingLeft, fallbackInset, topBar.paddingRight, topBar.paddingBottom)
+    /** 计算视图相对 DecorView 顶部的实际布局偏移（>0 说明系统已将内容区排在状态栏下方，无需再叠加状态栏高度）。 */
+    private fun topOffsetInDecor(view: View, decor: View?): Int {
+        var offset = 0
+        var cur: View? = view
+        while (cur != null && cur !== decor) {
+            offset += cur.top
+            cur = cur.parent as? View
+        }
+        return offset
+    }
 
-        topBar.setOnApplyWindowInsetsListener { v, insets ->
-            val topInset = if (Build.VERSION.SDK_INT >= 30) {
-                insets.getInsets(WindowInsets.Type.statusBars()).top
-            } else {
-                @Suppress("DEPRECATION")
-                insets.systemWindowInsetTop
+    fun applyStatusBarPadding(activity: Activity, topBar: View) {
+        val decor = runCatching { activity.window?.decorView }.getOrNull()
+        // 默认置 0：在 QQ 宿主进程中 DecorView 已消费状态栏高度并将 content 下移，若再加 status_bar_height 会导致顶栏翻倍偏高
+        topBar.setPadding(topBar.paddingLeft, 0, topBar.paddingRight, topBar.paddingBottom)
+
+        var unconsumedTopInset = 0
+
+        fun syncTopPad() {
+            val offset = topOffsetInDecor(topBar, decor)
+            val needed = if (offset > 0) 0 else unconsumedTopInset
+            if (topBar.paddingTop != needed) {
+                topBar.setPadding(topBar.paddingLeft, needed, topBar.paddingRight, topBar.paddingBottom)
             }
-            v.setPadding(v.paddingLeft, if (topInset > 0) topInset else fallbackInset, v.paddingRight, v.paddingBottom)
+        }
+
+        topBar.setOnApplyWindowInsetsListener { _, insets ->
+            @Suppress("DEPRECATION")
+            val sysTop = insets.systemWindowInsetTop
+            unconsumedTopInset = if (sysTop > 0) {
+                sysTop
+            } else if (Build.VERSION.SDK_INT >= 30 && decor?.fitsSystemWindows == false) {
+                val raw = insets.getInsets(WindowInsets.Type.statusBars()).top
+                if (topOffsetInDecor(topBar, decor) > 0) 0 else raw
+            } else {
+                0
+            }
+            syncTopPad()
             insets
+        }
+
+        topBar.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+            val offset = topOffsetInDecor(topBar, decor)
+            val needed = if (offset > 0) 0 else unconsumedTopInset
+            if (topBar.paddingTop != needed) {
+                topBar.post { syncTopPad() }
+            }
         }
     }
 
@@ -495,24 +604,29 @@ object SettingsUi {
     fun rowPressedColor(ctx: Context): Int =
         if (isNight(ctx)) 0xFF28282C.toInt() else 0xFFECEEF2.toInt()
 
-    /** QQ 原生 `#0099FF` 蓝色胶囊 Switch。 */
+    /** 仿 QQ 原生 `QUISwitch` 胶囊开关（自动跟随简洁模式多彩主题色，紧凑 `48×24dp` 比例）。 */
     fun pillSwitch(ctx: Context, checked: Boolean = false): Switch {
-        val onColor = color(ctx, R.color.accent)
-        val offTrack = if (isNight(ctx)) 0xFF39393D.toInt() else 0xFFDCDEE5.toInt()
-        val thumbSize = dp(ctx, 22)
-        val trackW = dp(ctx, 44)
-        val trackH = dp(ctx, 26)
+        val onColor = accentColor(ctx)
+        val offTrack = if (isNight(ctx)) 0xFF39393D.toInt() else 0xFFE3E5EB.toInt()
+        val circlePx = dp(ctx, 20)
+        val insetPx = dp(ctx, 2)
+        val trackW = dp(ctx, 46)
+        val trackH = dp(ctx, 24)
 
-        fun thumb() = GradientDrawable().apply {
-            shape = GradientDrawable.OVAL
-            setColor(Color.WHITE)
-            setSize(thumbSize, thumbSize)
-            setStroke(dp(ctx, 2), Color.TRANSPARENT)
+        fun thumb(): Drawable {
+            val circle = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(Color.WHITE)
+                setSize(circlePx, circlePx)
+            }
+            return LayerDrawable(arrayOf(circle)).apply {
+                setLayerInset(0, insetPx, insetPx, insetPx, insetPx)
+            }
         }
 
         fun track(isOn: Boolean) = GradientDrawable().apply {
             shape = GradientDrawable.RECTANGLE
-            cornerRadius = dp(ctx, 13).toFloat()
+            cornerRadius = (trackH / 2f)
             setColor(if (isOn) onColor else offTrack)
             setSize(trackW, trackH)
         }
@@ -522,6 +636,11 @@ object SettingsUi {
             textOn = ""
             textOff = ""
             showText = false
+            splitTrack = false
+            thumbTextPadding = 0
+            switchMinWidth = trackW
+            minWidth = 0
+            minimumWidth = 0
             isChecked = checked
             thumbDrawable = StateListDrawable().apply {
                 addState(intArrayOf(android.R.attr.state_checked), thumb())
@@ -655,7 +774,7 @@ object SettingsUi {
             }
         }
 
-        val checkColor = color(ctx, R.color.accent)
+        val checkColor = accentColor(ctx)
         for (i in items.indices) {
             if (i > 0) card.addView(quiIndentedDivider(ctx))
             val (title, sub) = items[i]
@@ -735,7 +854,7 @@ object SettingsUi {
         }
     }
 
-    /** QQ 蓝操作按钮。 */
+    /** 跟随宿主 QQ 当前简洁主题配色的操作按钮。 */
     fun actionButton(
         ctx: Context,
         label: String,
@@ -743,15 +862,17 @@ object SettingsUi {
         danger: Boolean = false,
         onClick: () -> Unit,
     ): TextView {
+        val brand = accentColor(ctx)
+        val brandWash = accentWashColor(ctx)
         val bgNormal = when {
             danger -> color(ctx, R.color.danger_wash)
-            filled -> color(ctx, R.color.accent)
-            else -> color(ctx, R.color.accent_wash)
+            filled -> brand
+            else -> brandWash
         }
         val fgColor = when {
             danger -> color(ctx, R.color.danger)
             filled -> Color.WHITE
-            else -> color(ctx, R.color.accent)
+            else -> brand
         }
         return TextView(ctx).apply {
             text = label
@@ -769,23 +890,27 @@ object SettingsUi {
         }
     }
 
-    /** 圆角小标签（用于语气词标签、测试示例短句）。 */
+    /** 圆角小标签（用于语气词标签、测试示例短句，自动适配宿主主题色）。 */
     fun chipView(
         ctx: Context,
         label: String,
         accentStyle: Boolean = false,
         onClick: () -> Unit,
-    ): TextView = TextView(ctx).apply {
-        text = label
-        textSize = 13.5f
-        setTextColor(color(ctx, if (accentStyle) R.color.accent else R.color.text_primary))
-        setPadding(dp(ctx, 12), dp(ctx, 6), dp(ctx, 12), dp(ctx, 6))
-        background = pressableBg(
-            normalColor = color(ctx, if (accentStyle) R.color.accent_wash else R.color.surface_subtle),
-            pressedColor = color(ctx, R.color.accent_wash),
-            radiusPx = dp(ctx, 6).toFloat(),
-        )
-        setOnClickListener { onClick() }
+    ): TextView {
+        val brand = accentColor(ctx)
+        val brandWash = accentWashColor(ctx)
+        return TextView(ctx).apply {
+            text = label
+            textSize = 13.5f
+            setTextColor(if (accentStyle) brand else color(ctx, R.color.text_primary))
+            setPadding(dp(ctx, 12), dp(ctx, 6), dp(ctx, 12), dp(ctx, 6))
+            background = pressableBg(
+                normalColor = if (accentStyle) brandWash else color(ctx, R.color.surface_subtle),
+                pressedColor = brandWash,
+                radiusPx = dp(ctx, 6).toFloat(),
+            )
+            setOnClickListener { onClick() }
+        }
     }
 
     fun roundedBg(fillColor: Int, radiusPx: Float, strokeColor: Int = 0): GradientDrawable =

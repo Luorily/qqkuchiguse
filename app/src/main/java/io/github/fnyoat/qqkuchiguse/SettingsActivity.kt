@@ -1308,7 +1308,7 @@ class SettingsActivity : Activity() {
             background = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
                 cornerRadius = dp(6).toFloat()
-                setColor(if (item.kind == AffixKind.PREFIX) col(R.color.accent) else col(R.color.ok))
+                setColor(if (item.kind == AffixKind.PREFIX) col(R.color.ok) else SettingsUi.accentColor(this@SettingsActivity))
             }
         }
         row.addView(badge, LinearLayout.LayoutParams(dp(22), dp(22)).apply { rightMargin = dp(10) })
@@ -1695,7 +1695,7 @@ class SettingsActivity : Activity() {
         testerActive = true
 
         val ss = SpannableStringBuilder()
-        val highlight = col(R.color.accent)
+        val highlight = SettingsUi.accentColor(this)
         previews.forEach { p ->
             val (lead, rawBody, trail) = engine.splitChunkWhitespace(p.text)
             if (rawBody.isEmpty()) {

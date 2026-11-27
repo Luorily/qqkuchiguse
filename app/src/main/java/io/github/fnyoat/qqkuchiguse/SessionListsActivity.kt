@@ -181,20 +181,20 @@ class SessionListsActivity : Activity() {
         gravity = Gravity.CENTER
         val picked = id == selected
         val effective = id.mode == current.listModeFor(id.isGroup)
+        val brand = SettingsUi.accentColor(this)
+        val brandWash = SettingsUi.accentWashColor(this)
         setTextColor(
-            col(
-                when {
-                    picked -> R.color.accent
-                    effective -> R.color.ok
-                    else -> R.color.text_secondary
-                },
-            ),
+            when {
+                picked -> brand
+                effective -> col(R.color.ok)
+                else -> col(R.color.text_secondary)
+            },
         )
         typeface = if (picked || effective) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
         background = SettingsUi.roundedBg(
-            fillColor = col(if (picked) R.color.accent_wash else R.color.card),
+            fillColor = if (picked) brandWash else col(R.color.card),
             radiusPx = dp(8).toFloat(),
-            strokeColor = if (picked) col(R.color.accent) else 0,
+            strokeColor = if (picked) brand else 0,
         )
         setPadding(dp(4), dp(9), dp(4), dp(9))
         setOnClickListener {

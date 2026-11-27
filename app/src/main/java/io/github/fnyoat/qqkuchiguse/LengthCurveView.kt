@@ -7,11 +7,13 @@ package io.github.fnyoat.qqkuchiguse
 
 import android.content.Context
 import android.graphics.Canvas
+import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Path
 import android.util.AttributeSet
 import android.view.View
 import io.github.fnyoat.qqkuchiguse.config.KuchiguseConfig
+import io.github.fnyoat.qqkuchiguse.ui.SettingsUi
 import kotlin.math.roundToInt
 
 /**
@@ -26,6 +28,7 @@ class LengthCurveView @JvmOverloads constructor(
     private var maxLength: Int = 5
     private var gradient: Double = 1.0
     private var isEnabled: Boolean = true
+    private val brandColor: Int = SettingsUi.accentColor(context)
 
     private val axisPaint = Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
         color = 0xFF8A8A8E.toInt()
@@ -38,12 +41,12 @@ class LengthCurveView @JvmOverloads constructor(
         style = Paint.Style.STROKE
     }
     private val curvePaint = Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
-        color = 0xFFFF7FA8.toInt()
+        color = brandColor
         strokeWidth = dpF(2f)
         style = Paint.Style.STROKE
     }
     private val dotPaint = Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
-        color = 0xFFFF7FA8.toInt()
+        color = brandColor
         style = Paint.Style.FILL
     }
     private val labelPaint = Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
@@ -53,7 +56,7 @@ class LengthCurveView @JvmOverloads constructor(
     private val curveFill = paintFill()
 
     private fun paintFill(): Paint = Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
-        color = 0x33FF7FA8.toInt()
+        color = Color.argb(0x28, Color.red(brandColor), Color.green(brandColor), Color.blue(brandColor))
         style = Paint.Style.FILL
     }
 

@@ -170,7 +170,7 @@ class DebugActivity : Activity() {
     }
 
     private fun versionName(): String =
-        if (BuildConfig.VERSION_NAME.isEmpty()) "1.1.1" else BuildConfig.VERSION_NAME
+        if (BuildConfig.VERSION_NAME.isEmpty()) "1.1.2" else BuildConfig.VERSION_NAME
 
     private fun qqVersion(): String? = try {
         @Suppress("DEPRECATION")
