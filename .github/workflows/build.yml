@@ -12,7 +12,7 @@ jobs:
       # versionCode 现在是 app/build.gradle.kts 里的 VERSION_CODE 常量，跟历史长度无关。
       # 但 versionName 里的分支名和提交数还要读 git（`git rev-list --count HEAD` 在浅克隆
       # 下只数到 1），所以完整历史仍然要留着 —— 少了它只影响 versionName 的可读性。
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           fetch-depth: 0
 
@@ -37,7 +37,7 @@ jobs:
         run: chmod +x gradlew
 
       - name: Cache Gradle
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: ~/.gradle/caches
           key: gradle-${{ runner.os }}-${{ hashFiles('**/*.gradle.kts') }}

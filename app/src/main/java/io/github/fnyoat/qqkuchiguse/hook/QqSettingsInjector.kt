@@ -589,7 +589,7 @@ object QqSettingsInjector {
         }
 
         // 3B) RecyclerView 设置页结构（MainSettingFragment 未来改版兜底）
-        val recycler = findViewByClassHint(content, "RecyclerView")
+        val recycler = findViewByClassHint(content, "RecyclerView") as? ViewGroup
         if (recycler != null) {
             val parent = recycler.parent as? ViewGroup ?: return
             val card = buildQuiEntryCard(activity)
@@ -607,16 +607,25 @@ object QqSettingsInjector {
                     recycler.paddingRight,
                     recycler.paddingBottom,
                 )
-                val lp = ViewGroup.MarginLayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT,
-                ).apply {
-                    topMargin = (recycler.top + recycler.paddingTop - cardSpace + (8 * density).toInt()).coerceAtLeast(0)
-                }
+                val topMarginPx = (recycler.top + recycler.paddingTop - cardSpace + (8 * density).toInt()).coerceAtLeast(0)
+                val lp: ViewGroup.MarginLayoutParams = when (parent) {
+                    is FrameLayout -> FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                    )
+                    is RelativeLayout -> RelativeLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                    )
+                    else -> ViewGroup.MarginLayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                    )
+                }.apply { topMargin = topMarginPx }
                 parent.addView(card, lp)
                 recycler.viewTreeObserver.addOnScrollChangedListener {
                     // 跟随列表顶部偏移，不遮挡下方原生条目
-                    val firstChild = (recycler as? ViewGroup)?.getChildAt(0)
+                    val firstChild = recycler.getChildAt(0)
                     if (firstChild != null) {
                         card.translationY = (firstChild.top - recycler.paddingTop).toFloat().coerceAtMost(0f)
                     }
