@@ -215,6 +215,20 @@ class KuchiguseModuleEntry : de.robv.android.xposed.IXposedHookLoadPackage {
         } catch (t: Throwable) {
             Log.w(TAG, "activity resource inject hook failed: ${t.message}", t)
         }
+        try {
+            val m = Class.forName("android.app.Instrumentation").getDeclaredMethod(
+                "callActivityOnNewIntent", android.app.Activity::class.java, Intent::class.java,
+            )
+            XposedBridge.hookMethod(m, object : XC_MethodHook() {
+                override fun afterHookedMethod(param: MethodHookParam) {
+                    val activity = param.args.getOrNull(0) as? android.app.Activity ?: return
+                    val intent = param.args.getOrNull(1) as? Intent
+                    ActProxy.checkExternalOpenSettingsIntent(activity, intent)
+                }
+            })
+        } catch (t: Throwable) {
+            Log.w(TAG, "callActivityOnNewIntent hook failed: ${t.message}")
+        }
     }
 
     private fun hookQqSettingsEntry(loader: ClassLoader) {

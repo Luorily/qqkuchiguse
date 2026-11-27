@@ -13,15 +13,21 @@ package io.github.fnyoat.qqkuchiguse
 
 import android.app.Activity
 import android.app.Application
+import android.content.BroadcastReceiver
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
 import android.util.Log
 import io.github.fnyoat.qqkuchiguse.config.ConfigBridge
+import io.github.fnyoat.qqkuchiguse.hook.Reflect
 import java.lang.reflect.InvocationHandler
 import java.lang.reflect.Method
 import java.lang.reflect.Proxy
@@ -53,14 +59,24 @@ object ActProxy {
     /** 和 [ConfigBridge.LISTS_ACTIVITY] 同一个类名，别处都以那份为准。 */
     const val LISTS_ACTIVITY = ConfigBridge.LISTS_ACTIVITY
 
+    /** 供模块自身引导页跨进程唤起宿主内设置页的广播 Action 与冷启动 Intent 标记。 */
+    const val ACTION_OPEN_SETTINGS = "io.github.fnyoat.qqkuchiguse.ACTION_OPEN_SETTINGS"
+    const val EXTRA_OPEN_SETTINGS = "io.github.fnyoat.qqkuchiguse.EXTRA_OPEN_SETTINGS"
+
     @Volatile
     private var installed = false
+
+    @Volatile
+    private var receiverRegistered = false
+
+    @Volatile
+    private var lastExternalTriggerUptime = 0L
 
     fun isProxyActivity(className: String?): Boolean =
         className == SETTINGS_ACTIVITY || className == LISTS_ACTIVITY
 
     /**
-     * 从宿主 QQ 进程内的任意入口（QQ 原生设置页、聊天悬浮球齿轮等）统一拉起模块设置页。
+     * 从宿主 QQ 进程内的任意入口（QQ 原生设置页、聊天悬浮球齿轮、外部模块页唤醒）统一拉起模块设置页。
      */
     fun launchSettings(context: Context) {
         val intent = Intent().setClassName(ConfigBridge.HOST_PACKAGE, SETTINGS_ACTIVITY)
@@ -68,6 +84,67 @@ object ActProxy {
             intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
         context.startActivity(intent)
+    }
+
+    /**
+     * 在宿主 QQ 主进程注册广播接收器，响应模块引导页（LSPosed 模块设置 / 桌面图标）发来的「打开设置」指令。
+     */
+    fun registerOpenSettingsReceiver(app: Application) {
+        if (receiverRegistered) return
+        receiverRegistered = true
+        runCatching {
+            val filter = IntentFilter(ACTION_OPEN_SETTINGS)
+            val receiver = object : BroadcastReceiver() {
+                override fun onReceive(context: Context?, intent: Intent?) {
+                    triggerExternalOpenSettings(app)
+                }
+            }
+            if (Build.VERSION.SDK_INT >= 33) {
+                app.registerReceiver(receiver, filter, Context.RECEIVER_EXPORTED)
+            } else {
+                app.registerReceiver(receiver, filter)
+            }
+            Log.i(TAG, "registered ACTION_OPEN_SETTINGS receiver in host")
+        }.onFailure {
+            Log.w(TAG, "registerOpenSettingsReceiver failed: ${it.message}")
+        }
+    }
+
+    /**
+     * 检查宿主任意入口 Activity 是否带有来自模块引导页的唤醒标记（覆盖冷启动与 `onNewIntent` 热启动）。
+     */
+    fun checkExternalOpenSettingsIntent(activity: Activity, incomingIntent: Intent? = activity.intent) {
+        val shouldOpen = runCatching {
+            val i = incomingIntent ?: return@runCatching false
+            val flag = i.getBooleanExtra(EXTRA_OPEN_SETTINGS, false)
+            if (flag) {
+                i.removeExtra(EXTRA_OPEN_SETTINGS)
+                activity.intent?.removeExtra(EXTRA_OPEN_SETTINGS)
+            }
+            flag
+        }.getOrDefault(false)
+        if (shouldOpen) {
+            val appCtx = activity.applicationContext ?: activity
+            Handler(Looper.getMainLooper()).postDelayed({
+                triggerExternalOpenSettings(appCtx)
+            }, 300L)
+        }
+    }
+
+    private fun triggerExternalOpenSettings(fallbackCtx: Context) {
+        val now = SystemClock.uptimeMillis()
+        if (now - lastExternalTriggerUptime < 1500L) return
+        val active = Reflect.currentActivity()
+        if (active != null && isProxyActivity(active.javaClass.name) && !active.isFinishing) {
+            lastExternalTriggerUptime = now
+            return
+        }
+        lastExternalTriggerUptime = now
+        val targetCtx: Context = active
+            ?.takeIf { !it.isFinishing && !it.isDestroyed }
+            ?: fallbackCtx
+        runCatching { launchSettings(targetCtx) }
+            .onFailure { Log.e(TAG, "triggerExternalOpenSettings failed", it) }
     }
 
     /**

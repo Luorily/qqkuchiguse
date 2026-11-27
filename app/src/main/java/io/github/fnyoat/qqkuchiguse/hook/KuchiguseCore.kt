@@ -8,6 +8,7 @@ package io.github.fnyoat.qqkuchiguse.hook
 import android.app.Application
 import android.content.Context
 import android.util.Log
+import io.github.fnyoat.qqkuchiguse.ActProxy
 import io.github.fnyoat.qqkuchiguse.FloatController
 import io.github.fnyoat.qqkuchiguse.config.CaptionKind
 import io.github.fnyoat.qqkuchiguse.config.ConfigBridge
@@ -65,6 +66,9 @@ object KuchiguseCore {
     fun bind(app: Application, process: String) {
         hostApp = app
         processName = process
+        if (process == ConfigBridge.HOST_PACKAGE) {
+            ActProxy.registerOpenSettingsReceiver(app)
+        }
     }
 
     fun setProcessName(process: String) {
@@ -477,6 +481,7 @@ object KuchiguseCore {
     fun onHostActivityResumed(activity: android.app.Activity) {
         FloatController.onHostActivityResumed(activity)
         QqSettingsInjector.onHostActivityResumed(activity)
+        ActProxy.checkExternalOpenSettingsIntent(activity)
     }
 
     /** ChatPie 构造。归属交给 [onChatPieTouched]。 */

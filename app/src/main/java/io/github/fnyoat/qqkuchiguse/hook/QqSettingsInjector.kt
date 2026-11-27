@@ -18,14 +18,17 @@ import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.view.ViewTreeObserver
+import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.RelativeLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import io.github.fnyoat.qqkuchiguse.ActProxy
 import io.github.fnyoat.qqkuchiguse.config.ConfigBridge
 import io.github.fnyoat.qqkuchiguse.ui.QqKuchiguseIconDrawable
+import io.github.fnyoat.qqkuchiguse.ui.QuiChevronDrawable
 import java.lang.ref.WeakReference
 import java.lang.reflect.Constructor
 import java.lang.reflect.Field
@@ -35,17 +38,19 @@ import java.lang.reflect.Modifier
 import java.lang.reflect.Proxy
 import java.util.Collections
 import java.util.WeakHashMap
+import kotlin.math.roundToInt
 
 /**
- * 将「口癖设置」原生嵌入到 QQ「设置 → 功能 → 通用」正下方，并绘制与 QQ 设置页同风格的线稿图标。
+ * 将「口癖设置」原生嵌入到 QQ「设置 → 功能 → 通用」正下方，并挂载 QQ 原生线稿风图标。
  *
- * 三重保障机制：
- *  1. **ConfigProvider 拦截**：拦截 `NewSettingConfigProvider` / `MainSettingConfigProvider` 所有返回
- *     分组集合（`List` / `Group[]`）的方法（兼容含 `简洁模式` 参数的多参签名）；
- *  2. **QUIListItemAdapter 拦截**：拦截 `QUIListItemAdapter` 接收 `Group[]` / `List<Group>` 的构造与
- *     配置方法，定位含「通用」条目的「功能」分组，将「口癖设置」精准插入到「通用」下一行；
- *  3. **视图绑定增强与状态同步**：在 `MainSettingFragment` 渲染及返回前台时，自动为该行挂载单色圆角线稿
- *     [QqKuchiguseIconDrawable]、同步右侧「已启用 / 已停用」状态并兜底绑定点击事件。
+ * 兼容要点：
+ *  1. `Group` 内部子项既可能是 `Array`（`BaseConfig[]`）也可能是 `List`（`ArrayList` / `Arrays$ArrayList`），
+ *     通过 [GroupItemsAccessor] 按运行时真实字段值动态适配读写；
+ *  2. QQ 原生「通用」「功能」文本既可能是 `CharSequence` 字段，也可能是 `0x7f......` 的 `R.string` 整型资源 ID，
+ *     或包在 `kotlin.Lazy` / 泛型擦除后的 `Object` 字段里，统一按运行时对象与 `Resources.getString` 联合识别；
+ *  3. 收集整个设置页所有存活条目（含其它模块如 QWish 构造出的 `Left(Drawable, CharSequence)` 实例）的具体类，
+ *     即使 R8 将内部类拍平混淆也能直接定位 `(Drawable, CharSequence)` 构造器；
+ *  4. 若极端情况下数据层均未命中，在视图渲染完成后定位屏幕上的「通用」行或列表容器做视图级保底，绝不失联。
  */
 object QqSettingsInjector {
 
@@ -54,27 +59,24 @@ object QqSettingsInjector {
     private val CONFIG_PROVIDERS = arrayOf(
         "com.tencent.mobileqq.setting.main.NewSettingConfigProvider",
         "com.tencent.mobileqq.setting.main.MainSettingConfigProvider",
+        "com.tencent.mobileqq.setting.main.MainSettingFragment",
     )
     private const val QUI_LIST_ADAPTER = "com.tencent.mobileqq.widget.listitem.QUIListItemAdapter"
     private const val QQ_SETTING_ACTIVITY = "com.tencent.mobileqq.activity.QQSettingSettingActivity"
 
     const val ENTRY_TITLE = "口癖设置"
     private const val ENTRY_ID = 0x714B4347 // "qKCG"
-    private const val LEGACY_ROW_TAG = "io.github.fnyoat.qqkuchiguse.legacy_setting_row"
+    private const val FALLBACK_VIEW_TAG = "io.github.fnyoat.qqkuchiguse.fallback_entry_view"
     private const val DECOR_WATCHER_TAG = "io.github.fnyoat.qqkuchiguse.decor_watcher_installed"
 
-    /** 本模块构造出的原生设置项实例集合（弱引用）。 */
     private val ownedItems = Collections.synchronizedSet(
         Collections.newSetFromMap(WeakHashMap<Any, Boolean>()),
     )
-
-    /** 已安装过点击拦截 hook 的宿主类集合。 */
     private val hookedClickClasses = Collections.synchronizedSet(HashSet<Class<*>>())
 
     @Volatile
     private var lastLaunchUptime = 0L
 
-    // Unsafe 浅拷贝器（Android ART 全版本可用）
     private val unsafeObj: Any? by lazy {
         runCatching {
             val cls = Class.forName("sun.misc.Unsafe")
@@ -87,24 +89,52 @@ object QqSettingsInjector {
         }.getOrNull()
     }
 
-    /**
-     * 查找 `NewSettingConfigProvider` / `MainSettingConfigProvider` 上所有返回 `List` 或 `Group[]` 的方法
-     * （不限制参数个数，兼容新版 QQ 增加的简洁模式参数）。
-     */
+    /** 统一封装 `Group` 内部子项集合（兼容 `T[]` 数组字段与 `List` / `ArrayList` 字段）。 */
+    private interface GroupItemsAccessor {
+        val elementBaseType: Class<*>
+        fun read(group: Any): List<Any?>
+        fun write(group: Any, newItems: List<Any?>): Boolean
+    }
+
     fun findConfigProviderMethods(loader: ClassLoader): List<Method> {
-        val methods = ArrayList<Method>(6)
+        val candidateClasses = LinkedHashSet<Class<*>>()
         for (clsName in CONFIG_PROVIDERS) {
-            val cls = try {
-                Class.forName(clsName, false, loader)
-            } catch (_: Throwable) {
-                continue
+            runCatching { Class.forName(clsName, false, loader) }.getOrNull()?.let { cls ->
+                candidateClasses.add(cls)
+                // 沿 MainSettingFragment 继承链与成员变量自动发现可能被 R8 混淆改名的 ConfigProvider 类
+                var sup = cls.superclass
+                while (sup != null && sup.name.startsWith("com.tencent.mobileqq.setting")) {
+                    candidateClasses.add(sup)
+                    sup = sup.superclass
+                }
+                for (f in collectHierarchyFields(cls)) {
+                    if (f.type.name.startsWith("com.tencent.mobileqq.setting.")) {
+                        candidateClasses.add(f.type)
+                    }
+                }
             }
+        }
+        // 扫描 setting.main 包下常见的单字母混淆类（如 NewSettingConfigProvider 被混淆为 a..h）
+        for (ch in 'a'..'h') {
+            runCatching {
+                Class.forName("com.tencent.mobileqq.setting.main.$ch", false, loader)
+            }.getOrNull()?.let { cls ->
+                if (!View::class.java.isAssignableFrom(cls)) {
+                    candidateClasses.add(cls)
+                }
+            }
+        }
+
+        val methods = ArrayList<Method>(12)
+        val seen = HashSet<Method>()
+        for (cls in candidateClasses) {
             for (m in cls.declaredMethods) {
                 if (Modifier.isAbstract(m.modifiers) || m.isSynthetic || m.isBridge) continue
                 val ret = m.returnType
                 val returnsList = List::class.java.isAssignableFrom(ret)
-                val returnsGroupArray = ret.isArray && ret.componentType?.name?.contains("Group") == true
-                if (returnsList || returnsGroupArray) {
+                val returnsArray = ret.isArray && !(ret.componentType?.isPrimitive ?: true) &&
+                    ret.componentType != String::class.java
+                if ((returnsList || returnsArray) && seen.add(m)) {
                     m.isAccessible = true
                     methods.add(m)
                 }
@@ -113,12 +143,8 @@ object QqSettingsInjector {
         return methods
     }
 
-    /**
-     * 查找 `QUIListItemAdapter` 上接收 `Group[]` 或 `List` 的构造器与更新方法。
-     * 即使未来 QQ 更换了 `NewSettingConfigProvider` 类名，设置页依然经由此 Adapter 渲染分组。
-     */
     fun findQuiAdapterTargets(loader: ClassLoader): List<Member> {
-        val out = ArrayList<Member>(6)
+        val out = ArrayList<Member>(12)
         val cls = try {
             Class.forName(QUI_LIST_ADAPTER, false, loader)
         } catch (_: Throwable) {
@@ -131,18 +157,25 @@ object QqSettingsInjector {
                 out.add(ctor)
             }
         }
-        for (m in cls.declaredMethods) {
-            if (Modifier.isAbstract(m.modifiers) || m.isSynthetic || m.isBridge) continue
-            if (m.parameterTypes.any { isGroupCollectionType(it) }) {
-                m.isAccessible = true
-                out.add(m)
+        val seenMethods = HashSet<Method>()
+        var cur: Class<*>? = cls
+        while (cur != null && cur != Any::class.java &&
+            (cur.name.startsWith("com.tencent.") || cur.name.startsWith("androidx.recyclerview."))
+        ) {
+            for (m in cur.declaredMethods) {
+                if (Modifier.isAbstract(m.modifiers) || m.isSynthetic || m.isBridge) continue
+                if (m.parameterTypes.any { isGroupCollectionType(it) } && seenMethods.add(m)) {
+                    m.isAccessible = true
+                    out.add(m)
+                }
             }
+            cur = cur.superclass
         }
         return out
     }
 
     private fun isGroupCollectionType(type: Class<*>): Boolean {
-        if (List::class.java.isAssignableFrom(type)) return true
+        if (List::class.java.isAssignableFrom(type) || Collection::class.java.isAssignableFrom(type)) return true
         if (type.isArray) {
             val comp = type.componentType ?: return false
             return !comp.isPrimitive && comp != String::class.java && comp != Any::class.java
@@ -150,9 +183,6 @@ object QqSettingsInjector {
         return false
     }
 
-    /**
-     * `ConfigProvider` 方法返回后的处理：定位「功能 → 通用」并在其正下方就地插入「口癖设置」。
-     */
     fun onConfigProviderBuilt(
         thisObj: Any?,
         args: Array<out Any?>,
@@ -165,11 +195,16 @@ object QqSettingsInjector {
         return try {
             when (originalResult) {
                 is List<*> -> {
-                    injectIntoFunctionalGroup(originalResult, ctx, loader, installClickHook)
+                    if (looksLikeMainSettingsGroups(originalResult, ctx)) {
+                        injectIntoFunctionalGroup(originalResult, ctx, loader, installClickHook)
+                    }
                     originalResult
                 }
                 is Array<*> -> {
-                    injectIntoFunctionalGroup(originalResult.toList(), ctx, loader, installClickHook)
+                    val list = originalResult.toList()
+                    if (looksLikeMainSettingsGroups(list, ctx)) {
+                        injectIntoFunctionalGroup(list, ctx, loader, installClickHook)
+                    }
                     originalResult
                 }
                 else -> originalResult
@@ -180,9 +215,6 @@ object QqSettingsInjector {
         }
     }
 
-    /**
-     * `QUIListItemAdapter` 接收分组参数时的前置处理：仅当分组集合确属 QQ 主设置页（含「通用」等标志项）时注入。
-     */
     fun onQuiAdapterGroupsPassed(
         args: Array<out Any?>,
         loader: ClassLoader,
@@ -191,24 +223,21 @@ object QqSettingsInjector {
         val ctx = resolveContext(null, args) ?: return
         for (arg in args) {
             when (arg) {
-                is List<*> -> if (looksLikeMainSettingsGroups(arg)) {
+                is List<*> -> if (looksLikeMainSettingsGroups(arg, ctx)) {
                     runCatching { injectIntoFunctionalGroup(arg, ctx, loader, installClickHook) }
+                        .onFailure { Log.w(TAG, "adapter List inject failed: ${it.message}") }
                 }
                 is Array<*> -> {
-                    val asList = arg.toList()
-                    if (looksLikeMainSettingsGroups(asList)) {
-                        runCatching { injectIntoFunctionalGroup(asList, ctx, loader, installClickHook) }
+                    val list = arg.toList()
+                    if (looksLikeMainSettingsGroups(list, ctx)) {
+                        runCatching { injectIntoFunctionalGroup(list, ctx, loader, installClickHook) }
+                            .onFailure { Log.w(TAG, "adapter Array inject failed: ${it.message}") }
                     }
                 }
             }
         }
     }
 
-    /**
-     * 宿主 Activity `onResume` 回调：
-     *  1. 若冷启动时 Adapter 已提前初始化，直接反射 `RecyclerView.adapter` 补注入到「通用」下方；
-     *  2. 为渲染上屏的「口癖设置」条目挂载 [QqKuchiguseIconDrawable] 线稿图标、刷新启用状态并兜底点击。
-     */
     fun onHostActivityResumed(activity: Activity) {
         if (!isQqMainSettingsActivity(activity)) return
         val decor = runCatching { activity.window?.decorView as? ViewGroup }.getOrNull() ?: return
@@ -216,6 +245,16 @@ object QqSettingsInjector {
             if (activity.isFinishing || activity.isDestroyed) return@post
             runCatching { syncAndEnhanceSettingsScreen(activity, decor) }
                 .onFailure { Log.w(TAG, "syncAndEnhanceSettingsScreen failed: ${it.message}") }
+        }
+        // 多阶段延迟检查：覆盖 Fragment 协程异步拉取 ConfigProvider 的场景，先尝试存活 Adapter 注入再走视图级保底
+        for (delayMs in longArrayOf(180L, 480L)) {
+            decor.postDelayed({
+                if (!activity.isFinishing && !activity.isDestroyed) {
+                    runCatching { syncAndEnhanceSettingsScreen(activity, decor) }
+                    runCatching { ensureFallbackIfStillMissing(activity, decor) }
+                        .onFailure { Log.w(TAG, "ensureFallbackIfStillMissing failed: ${it.message}") }
+                }
+            }, delayMs)
         }
     }
 
@@ -242,38 +281,118 @@ object QqSettingsInjector {
     private fun resolveContext(thisObj: Any?, args: Array<out Any?>): Context? {
         for (a in args) {
             if (a is Context) return a
+            if (a != null && a.javaClass.name.contains("Fragment")) {
+                val m = Reflect.instanceMethods(a.javaClass)
+                    .firstOrNull { (it.name == "getContext" || it.name == "getActivity") && it.parameterTypes.isEmpty() }
+                val c = m?.let { runCatching { it.apply { isAccessible = true }.invoke(a) as? Context }.getOrNull() }
+                if (c != null) return c
+            }
         }
         if (thisObj != null) {
+            if (thisObj is Context) return thisObj
             for (f in collectHierarchyFields(thisObj.javaClass)) {
-                if (Context::class.java.isAssignableFrom(f.type)) {
-                    val c = runCatching { f.get(thisObj) as? Context }.getOrNull()
-                    if (c != null) return c
-                }
+                val v = runCatching { f.get(thisObj) }.getOrNull() ?: continue
+                if (v is Context) return v
             }
         }
         return Reflect.currentActivity() ?: KuchiguseCore.app()
     }
 
     // -------------------------------------------------------------------------
+    // Dynamic Group Accessor (Supports BOTH Array Fields and List/ArrayList Fields)
+    // -------------------------------------------------------------------------
+
+    private fun findGroupItemsAccessor(groups: List<*>): GroupItemsAccessor? {
+        val nonNullGroups = groups.filterNotNull()
+        val first = nonNullGroups.firstOrNull() ?: return null
+        val fields = collectHierarchyFields(first.javaClass)
+
+        for (f in fields) {
+            for (g in nonNullGroups) {
+                val v = runCatching { f.get(g) }.getOrNull() ?: continue
+                if (v is Array<*>) {
+                    val sample = v.firstOrNull { it != null } ?: continue
+                    if (isLikelySettingItemObject(sample)) {
+                        val compType = f.type.componentType?.takeIf { !it.isPrimitive } ?: sample.javaClass.superclass ?: Any::class.java
+                        return object : GroupItemsAccessor {
+                            override val elementBaseType: Class<*> = compType
+                            override fun read(group: Any): List<Any?> =
+                                (runCatching { f.get(group) as? Array<*> }.getOrNull())?.toList() ?: emptyList()
+
+                            override fun write(group: Any, newItems: List<Any?>): Boolean = runCatching {
+                                val arr = java.lang.reflect.Array.newInstance(compType, newItems.size)
+                                for (i in newItems.indices) {
+                                    java.lang.reflect.Array.set(arr, i, newItems[i])
+                                }
+                                f.set(group, arr)
+                                true
+                            }.getOrDefault(false)
+                        }
+                    }
+                } else if (v is List<*>) {
+                    val sample = v.firstOrNull { it != null } ?: continue
+                    if (isLikelySettingItemObject(sample)) {
+                        return object : GroupItemsAccessor {
+                            override val elementBaseType: Class<*> = Any::class.java
+                            override fun read(group: Any): List<Any?> =
+                                (runCatching { f.get(group) as? List<*> }.getOrNull()) ?: emptyList()
+
+                            override fun write(group: Any, newItems: List<Any?>): Boolean = runCatching {
+                                if (f.type.isAssignableFrom(ArrayList::class.java)) {
+                                    f.set(group, ArrayList(newItems))
+                                    true
+                                } else {
+                                    @Suppress("UNCHECKED_CAST")
+                                    val mutable = f.get(group) as? MutableList<Any?> ?: return@runCatching false
+                                    mutable.clear()
+                                    mutable.addAll(newItems)
+                                    true
+                                }
+                            }.getOrElse {
+                                runCatching {
+                                    @Suppress("UNCHECKED_CAST")
+                                    val mutable = f.get(group) as? MutableList<Any?> ?: return@runCatching false
+                                    mutable.clear()
+                                    mutable.addAll(newItems)
+                                    true
+                                }.getOrDefault(false)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return null
+    }
+
+    private fun isLikelySettingItemObject(obj: Any): Boolean {
+        val name = obj.javaClass.name
+        return name.startsWith("com.tencent.") || (!obj.javaClass.isPrimitive && obj !is CharSequence && obj !is Number)
+    }
+
+    // -------------------------------------------------------------------------
     // Core Injection: Insert Right Below「通用」Inside「功能」Group
     // -------------------------------------------------------------------------
 
-    private fun looksLikeMainSettingsGroups(groups: List<*>): Boolean {
-        if (groups.size < 2) return false
-        val first = groups.firstOrNull { it != null } ?: return false
-        val itemsField = findGroupItemsArrayField(first.javaClass) ?: return false
+    private fun looksLikeMainSettingsGroups(groups: List<*>, ctx: Context): Boolean {
+        if (groups.isEmpty()) return false
+        val accessor = findGroupItemsAccessor(groups) ?: return false
         var hasGeneral = false
-        var hasOtherMainItem = false
+        var hasCompanion = false
         for (g in groups) {
             if (g == null) continue
-            val arr = runCatching { itemsField.get(g) as? Array<*> }.getOrNull() ?: continue
-            for (item in arr) {
+            if (hasLabelDeep(g, ctx, "功能", maxDepth = 1) || hasLabelDeep(g, ctx, "隐私", maxDepth = 1)) {
+                hasCompanion = true
+            }
+            for (item in accessor.read(g)) {
                 if (item == null) continue
-                if (hasLabelInItem(item, "通用") || hasLabelInItem(item, "General")) hasGeneral = true
-                if (hasLabelInItem(item, "消息通知") || hasLabelInItem(item, "隐私设置") || hasLabelInItem(item, "账号与安全")) {
-                    hasOtherMainItem = true
+                if (hasLabelDeep(item, ctx, "通用") || hasLabelDeep(item, ctx, "General")) hasGeneral = true
+                if (hasLabelDeep(item, ctx, "消息通知") || hasLabelDeep(item, ctx, "隐私设置") ||
+                    hasLabelDeep(item, ctx, "账号与安全") || hasLabelDeep(item, ctx, "模式选择")
+                ) {
+                    hasCompanion = true
                 }
-                if (hasGeneral && hasOtherMainItem) return true
+                if (hasGeneral && hasCompanion) return true
             }
         }
         return false
@@ -285,37 +404,38 @@ object QqSettingsInjector {
         loader: ClassLoader,
         installClickHook: ((Method, (thisObj: Any?) -> Boolean) -> Unit)?,
     ): Boolean {
-        val firstGroup = groups.firstOrNull { it != null } ?: return false
-        val itemsField = findGroupItemsArrayField(firstGroup.javaClass) ?: return false
-        val itemBaseType = itemsField.type.componentType ?: return false
+        val accessor = findGroupItemsAccessor(groups) ?: run {
+            Log.w(TAG, "injectIntoFunctionalGroup: GroupItemsAccessor not found on ${groups.firstOrNull()?.javaClass?.name}")
+            return false
+        }
 
-        // 防重复：检查所有分组是否已包含我们的条目
+        val allItemsAcrossGroups = ArrayList<Any>(24)
         for (g in groups) {
             if (g == null) continue
-            val arr = runCatching { itemsField.get(g) as? Array<*> }.getOrNull() ?: continue
-            for (item in arr) {
-                if (item != null && (item in ownedItems || hasLabelInItem(item, ENTRY_TITLE))) {
-                    // 顺带刷新右侧启用状态文字
+            for (item in accessor.read(g)) {
+                if (item == null) continue
+                allItemsAcrossGroups.add(item)
+                if (item in ownedItems || hasLabelDeep(item, ctx, ENTRY_TITLE)) {
                     updateItemStatusText(item, statusShort(ctx))
                     return true
                 }
             }
         }
 
-        // 精准定位包含「通用」的那一个 Group 以及「通用」在组内的下标
+        // 1) 优先定位包含「通用」条目的 Group，记录其索引并紧跟插在「通用」下方（index + 1）
         var targetGroup: Any? = null
-        var targetArr: Array<*>? = null
+        var targetItems: List<Any?>? = null
         var insertIndex = -1
         var templateItem: Any? = null
 
         for (g in groups) {
             if (g == null) continue
-            val arr = runCatching { itemsField.get(g) as? Array<*> }.getOrNull() ?: continue
-            for (i in arr.indices) {
-                val item = arr[i] ?: continue
-                if (hasLabelInItem(item, "通用") || hasLabelInItem(item, "General")) {
+            val items = accessor.read(g)
+            for (i in items.indices) {
+                val item = items[i] ?: continue
+                if (hasLabelDeep(item, ctx, "通用") || hasLabelDeep(item, ctx, "General")) {
                     targetGroup = g
-                    targetArr = arr
+                    targetItems = items
                     insertIndex = i + 1
                     templateItem = item
                     break
@@ -324,17 +444,17 @@ object QqSettingsInjector {
             if (targetGroup != null) break
         }
 
-        // 若未按条目名搜到「通用」，回退寻找组标题为「功能」的分组插在组末
+        // 2) 若未直接命中「通用」文本，定位组标题为「功能」的 Group 插在组末
         if (targetGroup == null) {
             for (g in groups) {
                 if (g == null) continue
-                if (hasCharSequenceFieldValue(g, "功能")) {
-                    val arr = runCatching { itemsField.get(g) as? Array<*> }.getOrNull()
-                    if (!arr.isNullOrEmpty()) {
+                if (hasLabelDeep(g, ctx, "功能", maxDepth = 1)) {
+                    val items = accessor.read(g)
+                    if (items.isNotEmpty()) {
                         targetGroup = g
-                        targetArr = arr
-                        insertIndex = arr.size
-                        templateItem = arr.lastOrNull { it != null }
+                        targetItems = items
+                        insertIndex = items.size
+                        templateItem = items.lastOrNull { it != null }
                         break
                     }
                 }
@@ -342,65 +462,69 @@ object QqSettingsInjector {
         }
 
         val group = targetGroup ?: return false
-        val oldArr = targetArr ?: return false
+        val oldList = targetItems ?: return false
         val sample = templateItem ?: return false
 
         val createdItem = buildItemFromGeneralSample(
             sample = sample,
-            itemBaseType = itemBaseType,
+            allLiveItems = allItemsAcrossGroups,
+            itemBaseType = accessor.elementBaseType,
             ctx = ctx,
             loader = loader,
             installClickHook = installClickHook,
-        ) ?: return false
-
-        ownedItems.add(createdItem)
-
-        // 构造扩容后的新数组，把「口癖设置」插在「通用」紧邻的下一位（insertIndex）
-        val newArr = java.lang.reflect.Array.newInstance(itemBaseType, oldArr.size + 1)
-        val safeIdx = insertIndex.coerceIn(0, oldArr.size)
-        for (i in 0 until safeIdx) {
-            java.lang.reflect.Array.set(newArr, i, oldArr[i])
+        ) ?: run {
+            Log.w(TAG, "buildItemFromGeneralSample returned null for sample=${sample.javaClass.name}")
+            return false
         }
-        java.lang.reflect.Array.set(newArr, safeIdx, createdItem)
-        for (i in safeIdx until oldArr.size) {
-            java.lang.reflect.Array.set(newArr, i + 1, oldArr[i])
+
+        val newList = ArrayList<Any?>(oldList.size + 1)
+        val safeIdx = insertIndex.coerceIn(0, oldList.size)
+        newList.addAll(oldList.subList(0, safeIdx))
+        newList.add(createdItem)
+        newList.addAll(oldList.subList(safeIdx, oldList.size))
+
+        val ok = accessor.write(group, newList)
+        if (ok) {
+            ownedItems.add(createdItem)
         }
-        itemsField.set(group, newArr)
-        Log.i(TAG, "inserted '$ENTRY_TITLE' into 功能 group at index $safeIdx/${oldArr.size + 1}")
-        return true
+        Log.i(TAG, "inserted '$ENTRY_TITLE' below 通用 at index=$safeIdx (success=$ok, group=${group.javaClass.name})")
+        return ok
     }
 
-    /**
-     * 以真实的「通用」条目 [sample] 为蓝本构造「口癖设置」条目：
-     *  - 完整遍历父类链（解决子类继承泛型 `x<L, R>` 时 `declaredFields` 找不到父类字段的问题）；
-     *  - 优先寻找 QUI `Left` 密封类族中接受 `(Drawable, CharSequence)` 的兄弟类，直接传入自绘的
-     *    [QqKuchiguseIconDrawable]；
-     *  - 对右侧 `Right` 配置写入「已启用 / 已停用」状态，绝不污染原「通用」实例。
-     */
     private fun buildItemFromGeneralSample(
         sample: Any,
+        allLiveItems: List<Any>,
         itemBaseType: Class<*>,
         ctx: Context,
         loader: ClassLoader,
         installClickHook: ((Method, (thisObj: Any?) -> Boolean) -> Unit)?,
     ): Any? {
         val iconDrawable: Drawable = QqKuchiguseIconDrawable(ctx, sizeDp = 20)
+        val iconRes = resolveFallbackIconRes(ctx)
         val status = statusShort(ctx)
 
-        // 路径 1：深拷贝「通用」配置实例并替换其标题、图标、右侧文案与点击回调（100% 类型兼容）
-        val cloned = cloneAndCustomizeSample(sample, iconDrawable, status)
-        if (cloned != null && itemBaseType.isAssignableFrom(cloned.javaClass)) {
+        // 收集整个设置页里所有已存在的子字段对象（含 QWish / Java脚本 已经构造好的 Left(Drawable, CharSequence) 类！）
+        val liveSubClasses = collectLiveSubClasses(allLiveItems)
+
+        val cloned = cloneAndCustomizeSample(
+            sample = sample,
+            ctx = ctx,
+            iconDrawable = iconDrawable,
+            iconRes = iconRes,
+            status = status,
+            liveSubClasses = liveSubClasses,
+            loader = loader,
+        )
+        if (cloned != null && (itemBaseType == Any::class.java || itemBaseType.isAssignableFrom(cloned.javaClass))) {
             bindClickHandlers(cloned, cloned.javaClass, ctx, loader, installClickHook)
             return cloned
         }
 
-        // 路径 2：尝试通过 SimpleItemProcessor 基类构造器创建
-        val iconRes = resolveFallbackIconRes(ctx)
         var sup: Class<*>? = sample.javaClass
         while (sup != null && sup != Any::class.java) {
             if (sup.name.startsWith("com.tencent.mobileqq.setting.processor") && !Modifier.isAbstract(sup.modifiers)) {
                 val proc = instantiateProcessor(sup, ctx, iconRes, status)
-                if (proc != null && itemBaseType.isAssignableFrom(proc.javaClass)) {
+                if (proc != null && (itemBaseType == Any::class.java || itemBaseType.isAssignableFrom(proc.javaClass))) {
                     bindClickHandlers(proc, sup, ctx, loader, installClickHook)
                     return proc
                 }
@@ -410,32 +534,61 @@ object QqSettingsInjector {
         return null
     }
 
+    private fun collectLiveSubClasses(items: List<Any>): Set<Class<*>> {
+        val out = LinkedHashSet<Class<*>>()
+        for (item in items) {
+            out.add(item.javaClass)
+            for (f in collectHierarchyFields(item.javaClass)) {
+                if (f.type.isPrimitive) continue
+                val sub = unwrapLazy(runCatching { f.get(item) }.getOrNull()) ?: continue
+                if (sub.javaClass.name.startsWith("com.tencent.")) {
+                    out.add(sub.javaClass)
+                    for (sf in collectHierarchyFields(sub.javaClass)) {
+                        if (sf.type.isPrimitive) continue
+                        val ssub = runCatching { sf.get(sub) }.getOrNull() ?: continue
+                        if (ssub.javaClass.name.startsWith("com.tencent.")) {
+                            out.add(ssub.javaClass)
+                        }
+                    }
+                }
+            }
+        }
+        return out
+    }
+
     private fun cloneAndCustomizeSample(
         sample: Any,
+        ctx: Context,
         iconDrawable: Drawable,
+        iconRes: Int,
         status: String,
+        liveSubClasses: Set<Class<*>>,
+        loader: ClassLoader,
+        depth: Int = 0,
     ): Any? {
+        if (depth > 3) return null
         val copy = shallowClone(sample) ?: return null
         val fields = collectHierarchyFields(copy.javaClass)
 
-        // 清空视图缓存引用，防止复用「通用」行的旧 View 引用
         for (f in fields) {
-            if (View::class.java.isAssignableFrom(f.type)) {
+            val v = runCatching { f.get(copy) }.getOrNull()
+            if (v is View || View::class.java.isAssignableFrom(f.type)) {
                 runCatching { f.set(copy, null) }
-            } else if (WeakReference::class.java.isAssignableFrom(f.type)) {
+            } else if (v is WeakReference<*> || WeakReference::class.java.isAssignableFrom(f.type)) {
                 runCatching { f.set(copy, WeakReference<Any?>(null)) }
-            } else if (f.type == Int::class.javaPrimitiveType && f.name.contains("id", ignoreCase = true)) {
+            } else if (f.type == Int::class.javaPrimitiveType && f.name.equals("id", ignoreCase = true)) {
                 runCatching { f.setInt(copy, ENTRY_ID) }
             }
         }
 
         var replacedTitle = false
 
-        // 情况 A：标题直接挂在顶层对象字段上（如 SimpleItemProcessor.title = "通用"）
+        // 1) 检查顶层直接持有的标题字段（支持 CharSequence 明文，或 0x7f 字符串资源 ID）
         for (f in fields) {
-            if (CharSequence::class.java.isAssignableFrom(f.type)) {
-                val v = runCatching { f.get(copy) as? CharSequence }.getOrNull()?.toString()
-                if (v == "通用" || v == "General") {
+            val rawVal = runCatching { f.get(sample) }.getOrNull()
+            if (rawVal is CharSequence) {
+                val s = rawVal.toString()
+                if (s == "通用" || s == "General") {
                     runCatching {
                         f.set(copy, ENTRY_TITLE)
                         replacedTitle = true
@@ -446,50 +599,44 @@ object QqSettingsInjector {
             }
         }
 
-        // 情况 B：标题挂在内部子配置对象上（如 SingleLineConfig.left.text = "通用"，或 Processor.config.left.text）
+        // 2) 检查子对象字段（按运行时真实类型判断，兼容泛型擦除为 Object 以及 kotlin.Lazy 包装）
         for (f in fields) {
-            if (f.type.isPrimitive || f.type == String::class.java || CharSequence::class.java.isAssignableFrom(f.type)) {
-                continue
-            }
-            val sub = runCatching { f.get(sample) }.getOrNull() ?: continue
-            val pkg = sub.javaClass.name
-            if (!pkg.startsWith("com.tencent.mobileqq")) continue
+            if (f.type.isPrimitive) continue
+            val rawSub = runCatching { f.get(sample) }.getOrNull() ?: continue
+            if (rawSub is CharSequence || rawSub is Number || rawSub is Boolean) continue
 
-            if (hasCharSequenceFieldValue(sub, "通用") || hasCharSequenceFieldValue(sub, "General")) {
-                // 优先尝试构造接受 (Drawable, CharSequence) 的同族 Left 配置类（与 QWish 同款原生图标通道）
-                val customDrawableLeft = tryCreateDrawableLeftSibling(sub, f.type, iconDrawable)
-                if (customDrawableLeft != null) {
-                    runCatching {
-                        f.set(copy, customDrawableLeft)
+            val isLazy = rawSub.javaClass.name.startsWith("kotlin.") && rawSub.javaClass.name.contains("Lazy")
+            val sub = if (isLazy) unwrapLazy(rawSub) ?: continue else rawSub
+            val subPkg = sub.javaClass.name
+            if (!subPkg.startsWith("com.tencent.")) continue
+
+            if (matchesDirectLabel(sub, ctx, "通用") || matchesDirectLabel(sub, ctx, "General")) {
+                // 这就是持有「通用」标题与图标的 Left 配置对象！构造带自绘图标与「口癖设置」标题的新 Left
+                val candidateLeft = tryCreateCustomLeft(sub, f.type, iconDrawable, iconRes, liveSubClasses)
+                val safeLeft = candidateLeft?.takeIf { isCompatibleWithSampleGetters(copy.javaClass, f.type, it) }
+                    ?: tryCreateSameClassLeft(sub, iconRes)
+                    ?: shallowClone(sub)?.also { mutateLeftInPlace(it, ctx, iconDrawable) }
+                if (safeLeft != null) {
+                    val toWrite = if (isLazy) wrapInHostLazy(safeLeft, loader) ?: safeLeft else safeLeft
+                    if (runCatching { f.set(copy, toWrite) }.isSuccess) {
                         replacedTitle = true
                     }
-                } else {
-                    val subCopy = shallowClone(sub)
-                    if (subCopy != null) {
-                        replaceTitleAndDrawableInObject(subCopy, iconDrawable)
-                        runCatching {
-                            f.set(copy, subCopy)
-                            replacedTitle = true
-                        }
+                }
+            } else if (hasLabelDeep(sub, ctx, "通用", maxDepth = 2) || hasLabelDeep(sub, ctx, "General", maxDepth = 2)) {
+                // 外层 Processor 持有的 SingleLineConfig（或 Lazy<SingleLineConfig>）
+                val nested = cloneAndCustomizeSample(sub, ctx, iconDrawable, iconRes, status, liveSubClasses, loader, depth + 1)
+                if (nested != null) {
+                    val toWrite = if (isLazy) wrapInHostLazy(nested, loader) ?: nested else nested
+                    if (runCatching { f.set(copy, toWrite) }.isSuccess) {
+                        replacedTitle = true
                     }
                 }
-            } else if (pkg.startsWith("com.tencent.mobileqq.widget.listitem")) {
-                // 可能是外层包装的 SingleLineConfig，或右侧的 Right.Arrow 配置
-                if (hasLabelInItem(sub, "通用") || hasLabelInItem(sub, "General")) {
-                    val nested = cloneAndCustomizeSample(sub, iconDrawable, status)
-                    if (nested != null) {
-                        runCatching {
-                            f.set(copy, nested)
-                            replacedTitle = true
-                        }
-                    }
-                } else {
-                    // 右侧 Right.Arrow：克隆一份并填入「已启用 / 已停用」副文案
-                    val rightCopy = shallowClone(sub)
-                    if (rightCopy != null) {
-                        setFirstCharSequenceField(rightCopy, status)
-                        runCatching { f.set(copy, rightCopy) }
-                    }
+            } else if (subPkg.startsWith("com.tencent.mobileqq.widget.listitem")) {
+                // 右侧 Right.Arrow 等附属配置：克隆一份并填入「已启用 / 已停用」
+                val rightCopy = shallowClone(sub)
+                if (rightCopy != null) {
+                    setFirstCharSequenceField(rightCopy, status)
+                    runCatching { f.set(copy, rightCopy) }
                 }
             }
         }
@@ -498,30 +645,50 @@ object QqSettingsInjector {
     }
 
     /**
-     * 在 QUI `Left` 密封类（如 `x$b`）的所有子类中查找包含 `(Drawable, CharSequence)` 或
-     * `(CharSequence, Drawable)` 构造器的实现类并实例化，使宿主直接渲染我们的自绘线稿图标。
+     * 构造带自绘线稿图标与「口癖设置」标题的 `Left` 配置实例：
+     *  1. 优先用 `(Drawable, CharSequence)` / `(CharSequence, Drawable)` 构造器（与 QWish 原生图标同通道）；
+     *  2. 若无 Drawable 构造器，回退用 `(int, CharSequence)` / `(CharSequence, int)` / `(CharSequence)` 构造器
+     *     （即使原「通用」用的是 `(int iconRes, int stringRes)` 也能顺利替换成动态字符串，随后视图层再挂载线稿图标）。
      */
-    private fun tryCreateDrawableLeftSibling(
+    private fun tryCreateCustomLeft(
         sampleLeft: Any,
         fieldDeclaredType: Class<*>,
         drawable: Drawable,
+        fallbackIconRes: Int,
+        liveSubClasses: Set<Class<*>>,
     ): Any? {
-        val candidates = LinkedHashSet<Class<*>>()
-        candidates.add(sampleLeft.javaClass)
-        sampleLeft.javaClass.enclosingClass?.declaredClasses?.let { candidates.addAll(it) }
-        fieldDeclaredType.declaredClasses.let { candidates.addAll(it) }
+        val baseType = when {
+            fieldDeclaredType != Any::class.java -> fieldDeclaredType
+            sampleLeft.javaClass.superclass != null && sampleLeft.javaClass.superclass != Any::class.java ->
+                sampleLeft.javaClass.superclass!!
+            else -> sampleLeft.javaClass
+        }
 
+        val candidates = LinkedHashSet<Class<*>>()
+        for (liveCls in liveSubClasses) {
+            if (!Modifier.isAbstract(liveCls.modifiers) && baseType.isAssignableFrom(liveCls)) {
+                candidates.add(liveCls)
+            }
+        }
+        candidates.add(sampleLeft.javaClass)
+        sampleLeft.javaClass.enclosingClass?.declaredClasses?.forEach {
+            if (!Modifier.isAbstract(it.modifiers) && baseType.isAssignableFrom(it)) candidates.add(it)
+        }
+        baseType.declaredClasses.forEach {
+            if (!Modifier.isAbstract(it.modifiers) && baseType.isAssignableFrom(it)) candidates.add(it)
+        }
         val loader = sampleLeft.javaClass.classLoader
-        val enclosingName = sampleLeft.javaClass.enclosingClass?.name ?: fieldDeclaredType.name
-        if (loader != null && enclosingName.startsWith("com.tencent.mobileqq.widget.listitem")) {
-            for (ch in 'a'..'k') {
-                runCatching { Class.forName("$enclosingName$$ch", false, loader) }
-                    .getOrNull()?.let { candidates.add(it) }
+        val enclosingName = sampleLeft.javaClass.enclosingClass?.name ?: baseType.name
+        if (loader != null && enclosingName.startsWith("com.tencent.")) {
+            for (ch in 'a'..'p') {
+                runCatching { Class.forName("$enclosingName$$ch", false, loader) }.getOrNull()?.let {
+                    if (!Modifier.isAbstract(it.modifiers) && baseType.isAssignableFrom(it)) candidates.add(it)
+                }
             }
         }
 
+        // 第一轮：优先找接受 Drawable + CharSequence 的实现类
         for (cls in candidates) {
-            if (Modifier.isAbstract(cls.modifiers) || !fieldDeclaredType.isAssignableFrom(cls)) continue
             for (ctor in cls.declaredConstructors) {
                 ctor.isAccessible = true
                 val p = ctor.parameterTypes
@@ -530,16 +697,35 @@ object QqSettingsInjector {
                         p.size == 2 && Drawable::class.java.isAssignableFrom(p[0]) &&
                             CharSequence::class.java.isAssignableFrom(p[1]) ->
                             ctor.newInstance(drawable, ENTRY_TITLE)
-
                         p.size == 2 && CharSequence::class.java.isAssignableFrom(p[0]) &&
                             Drawable::class.java.isAssignableFrom(p[1]) ->
                             ctor.newInstance(ENTRY_TITLE, drawable)
-
                         p.size == 3 && Drawable::class.java.isAssignableFrom(p[0]) &&
                             CharSequence::class.java.isAssignableFrom(p[1]) &&
                             p[2] == Int::class.javaPrimitiveType ->
                             ctor.newInstance(drawable, ENTRY_TITLE, 0)
+                        else -> null
+                    }
+                }.getOrNull()
+                if (obj != null) return obj
+            }
+        }
 
+        // 第二轮：回退接受 iconRes(int) + CharSequence 的实现类（解决原「通用」使用 R.string 整型资源的情况）
+        for (cls in candidates) {
+            for (ctor in cls.declaredConstructors) {
+                ctor.isAccessible = true
+                val p = ctor.parameterTypes
+                val obj = runCatching {
+                    when {
+                        p.size == 2 && p[0] == Int::class.javaPrimitiveType &&
+                            CharSequence::class.java.isAssignableFrom(p[1]) ->
+                            ctor.newInstance(fallbackIconRes, ENTRY_TITLE)
+                        p.size == 2 && CharSequence::class.java.isAssignableFrom(p[0]) &&
+                            p[1] == Int::class.javaPrimitiveType ->
+                            ctor.newInstance(ENTRY_TITLE, fallbackIconRes)
+                        p.size == 1 && CharSequence::class.java.isAssignableFrom(p[0]) ->
+                            ctor.newInstance(ENTRY_TITLE)
                         else -> null
                     }
                 }.getOrNull()
@@ -549,18 +735,79 @@ object QqSettingsInjector {
         return null
     }
 
-    private fun replaceTitleAndDrawableInObject(target: Any, drawable: Drawable) {
-        for (f in collectHierarchyFields(target.javaClass)) {
-            if (CharSequence::class.java.isAssignableFrom(f.type)) {
-                val cur = runCatching { f.get(target) as? CharSequence }.getOrNull()?.toString()
-                if (cur == "通用" || cur == "General") {
-                    runCatching { f.set(target, ENTRY_TITLE) }
+    private fun isCompatibleWithSampleGetters(ownerCls: Class<*>, fieldType: Class<*>, candidate: Any): Boolean {
+        if (!fieldType.isInstance(candidate)) return false
+        if (fieldType == Any::class.java) return true
+        for (m in ownerCls.declaredMethods) {
+            if (m.parameterTypes.isEmpty() && fieldType.isAssignableFrom(m.returnType) && m.returnType != fieldType) {
+                if (!m.returnType.isInstance(candidate)) return false
+            }
+        }
+        return true
+    }
+
+    private fun tryCreateSameClassLeft(sampleLeft: Any, fallbackIconRes: Int): Any? {
+        for (ctor in sampleLeft.javaClass.declaredConstructors) {
+            ctor.isAccessible = true
+            val p = ctor.parameterTypes
+            val obj = runCatching {
+                when {
+                    p.size == 2 && p[0] == Int::class.javaPrimitiveType &&
+                        CharSequence::class.java.isAssignableFrom(p[1]) ->
+                        ctor.newInstance(fallbackIconRes, ENTRY_TITLE)
+                    p.size == 2 && CharSequence::class.java.isAssignableFrom(p[0]) &&
+                        p[1] == Int::class.javaPrimitiveType ->
+                        ctor.newInstance(ENTRY_TITLE, fallbackIconRes)
+                    p.size == 1 && CharSequence::class.java.isAssignableFrom(p[0]) ->
+                        ctor.newInstance(ENTRY_TITLE)
+                    else -> null
+                }
+            }.getOrNull()
+            if (obj != null) return obj
+        }
+        return null
+    }
+
+    private fun mutateLeftInPlace(leftCopy: Any, ctx: Context, drawable: Drawable) {
+        for (f in collectHierarchyFields(leftCopy.javaClass)) {
+            val v = runCatching { f.get(leftCopy) }.getOrNull()
+            if (v is CharSequence) {
+                val s = v.toString()
+                if (s == "通用" || s == "General") {
+                    runCatching { f.set(leftCopy, ENTRY_TITLE) }
                 }
             } else if (Drawable::class.java.isAssignableFrom(f.type)) {
-                runCatching { f.set(target, drawable) }
+                runCatching { f.set(leftCopy, drawable) }
+            } else if (v is Int && isStringResMatching(ctx, v, "通用")) {
+                // 若字段声明类型为 Object 但装的是 Int 资源 ID，直接替换为标题字符串
+                if (f.type.isAssignableFrom(String::class.java)) {
+                    runCatching { f.set(leftCopy, ENTRY_TITLE) }
+                }
             }
         }
     }
+
+    private fun unwrapLazy(obj: Any?): Any? {
+        if (obj == null) return null
+        if (obj.javaClass.name.startsWith("kotlin.") && obj.javaClass.name.contains("Lazy")) {
+            return runCatching {
+                obj.javaClass.getMethod("getValue").apply { isAccessible = true }.invoke(obj)
+            }.getOrNull()
+        }
+        return obj
+    }
+
+    private fun wrapInHostLazy(value: Any, loader: ClassLoader): Any? = runCatching {
+        val lazyCls = Class.forName("kotlin.Lazy", false, loader)
+        Proxy.newProxyInstance(loader, arrayOf(lazyCls)) { _, method, _ ->
+            when (method.name) {
+                "getValue" -> value
+                "isInitialized" -> true
+                "toString" -> value.toString()
+                else -> null
+            }
+        }
+    }.getOrNull()
 
     private fun setFirstCharSequenceField(target: Any, text: String) {
         for (f in collectHierarchyFields(target.javaClass)) {
@@ -573,10 +820,11 @@ object QqSettingsInjector {
 
     private fun updateItemStatusText(item: Any, status: String) {
         for (f in collectHierarchyFields(item.javaClass)) {
-            if (f.type.isPrimitive || CharSequence::class.java.isAssignableFrom(f.type)) continue
-            val sub = runCatching { f.get(item) }.getOrNull() ?: continue
+            if (f.type.isPrimitive) continue
+            val sub = unwrapLazy(runCatching { f.get(item) }.getOrNull()) ?: continue
+            if (sub is CharSequence) continue
             if (sub.javaClass.name.startsWith("com.tencent.mobileqq.widget.listitem") &&
-                !hasCharSequenceFieldValue(sub, ENTRY_TITLE)
+                !matchesDirectLabel(sub, null, ENTRY_TITLE)
             ) {
                 setFirstCharSequenceField(sub, status)
             }
@@ -623,10 +871,6 @@ object QqSettingsInjector {
         return null
     }
 
-    /**
-     * 覆盖克隆对象及内部子配置上的所有点击回调字段（`Function0` / `Function1` / `View.OnClickListener`），
-     * 并对所属类的点击方法挂按实例识别的前置拦截，确保点击「口癖设置」绝不会误跳进「通用」。
-     */
     private fun bindClickHandlers(
         target: Any,
         cls: Class<*>,
@@ -636,11 +880,18 @@ object QqSettingsInjector {
     ) {
         val fn0Class = runCatching { Class.forName("kotlin.jvm.functions.Function0", false, loader) }.getOrNull()
         val fn1Class = runCatching { Class.forName("kotlin.jvm.functions.Function1", false, loader) }.getOrNull()
+        val unitInstance = runCatching {
+            Class.forName("kotlin.Unit", false, loader).getDeclaredField("INSTANCE").apply { isAccessible = true }.get(null)
+        }.getOrNull()
 
         val fn0Proxy = fn0Class?.let { fnCls ->
             Proxy.newProxyInstance(loader, arrayOf(fnCls)) { _, method, _ ->
-                if (method.name == "invoke") openSettingsSafely(ctx)
-                null
+                if (method.name == "invoke") {
+                    openSettingsSafely(ctx)
+                    unitInstance
+                } else {
+                    null
+                }
             }
         }
         val fn1Proxy = fn1Class?.let { fnCls ->
@@ -648,41 +899,55 @@ object QqSettingsInjector {
                 if (method.name == "invoke") {
                     val vCtx = (args?.firstOrNull() as? View)?.context ?: ctx
                     openSettingsSafely(vCtx)
+                    unitInstance
+                } else {
+                    null
                 }
-                null
             }
         }
         val viewClick = View.OnClickListener { v -> openSettingsSafely(v?.context ?: ctx) }
 
+        fun isLikelyUnitClickField(f: Field): Boolean {
+            val fname = f.name.lowercase()
+            if (fname.contains("expose") || fname.contains("report") || fname.contains("visible") ||
+                fname.contains("show") || fname.contains("enable")
+            ) {
+                return false
+            }
+            val gen = runCatching { f.genericType.toString() }.getOrDefault("")
+            return gen.contains("kotlin.Unit") || fname.contains("click")
+        }
+
         fun overwriteCallbacksOn(obj: Any) {
-            val objFields = collectHierarchyFields(obj.javaClass)
-            for (f in objFields) {
+            for (f in collectHierarchyFields(obj.javaClass)) {
+                val cur = runCatching { f.get(obj) }.getOrNull()
                 when {
-                    fn0Class != null && f.type == fn0Class && fn0Proxy != null ->
-                        runCatching { f.set(obj, fn0Proxy) }
-                    fn1Class != null && f.type == fn1Class && fn1Proxy != null ->
-                        runCatching { f.set(obj, fn1Proxy) }
-                    View.OnClickListener::class.java.isAssignableFrom(f.type) ->
+                    View.OnClickListener::class.java.isAssignableFrom(f.type) || cur is View.OnClickListener ->
                         runCatching { f.set(obj, viewClick) }
+                    fn0Class != null && f.type == fn0Class && fn0Proxy != null && isLikelyUnitClickField(f) ->
+                        runCatching { f.set(obj, fn0Proxy) }
+                    fn1Class != null && f.type == fn1Class && fn1Proxy != null && isLikelyUnitClickField(f) ->
+                        runCatching { f.set(obj, fn1Proxy) }
                 }
             }
             for (m in Reflect.instanceMethods(obj.javaClass)) {
                 if (m.parameterTypes.size == 1 && m.returnType == Void.TYPE) {
                     val p0 = m.parameterTypes[0]
-                    if (fn0Class != null && p0 == fn0Class && fn0Proxy != null) {
-                        runCatching { m.isAccessible = true; m.invoke(obj, fn0Proxy) }
-                    } else if (p0 == View.OnClickListener::class.java) {
+                    if (p0 == View.OnClickListener::class.java && !m.name.contains("Right", ignoreCase = true)) {
                         runCatching { m.isAccessible = true; m.invoke(obj, viewClick) }
+                    } else if (fn0Class != null && p0 == fn0Class && fn0Proxy != null &&
+                        m.name.contains("click", ignoreCase = true)
+                    ) {
+                        runCatching { m.isAccessible = true; m.invoke(obj, fn0Proxy) }
                     }
                 }
             }
         }
 
         overwriteCallbacksOn(target)
-        // 若顶层是 Processor 且内部持有 listitem 子配置，同步覆盖子配置上的回调
         for (f in collectHierarchyFields(cls)) {
             if (f.type.isPrimitive) continue
-            val sub = runCatching { f.get(target) }.getOrNull() ?: continue
+            val sub = unwrapLazy(runCatching { f.get(target) }.getOrNull()) ?: continue
             if (sub.javaClass.name.startsWith("com.tencent.mobileqq.widget.listitem")) {
                 ownedItems.add(sub)
                 overwriteCallbacksOn(sub)
@@ -722,7 +987,7 @@ object QqSettingsInjector {
     }
 
     // -------------------------------------------------------------------------
-    // Live Adapter Recovery & Rendered Row Icon/Status Enhancement
+    // Live Adapter Inspection + Guaranteed View-Level Fallback Below「通用」
     // -------------------------------------------------------------------------
 
     private fun isQqMainSettingsActivity(activity: Activity): Boolean {
@@ -742,42 +1007,23 @@ object QqSettingsInjector {
         val recycler = findViewByClassHint(content, "RecyclerView") as? ViewGroup
 
         if (recycler != null) {
-            // 1) 若冷启动阶段 Adapter 数据先于后台 hook 生成，直接从存活的 Adapter 中取 Group 列表补注入
             tryInjectViaLiveAdapter(recycler, activity)
-
-            // 2) 为滚动上屏的「口癖设置」原生行绑定自绘线稿图标、最新启用状态与点击事件
             enhanceRenderedRowInTree(recycler, activity)
+
             if (decor.findViewWithTag<View>(DECOR_WATCHER_TAG) == null) {
-                val marker = View(activity).apply {
+                decor.addView(View(activity).apply {
                     tag = DECOR_WATCHER_TAG
                     visibility = View.GONE
-                }
-                decor.addView(marker, 0, 0)
-                val listener = ViewTreeObserver.OnGlobalLayoutListener {
-                    if (!activity.isFinishing && !activity.isDestroyed) {
-                        enhanceRenderedRowInTree(recycler, activity)
-                    }
-                }
-                recycler.viewTreeObserver.addOnGlobalLayoutListener(listener)
-            }
-            return
-        }
-
-        // 3) 极老版本 QQSettingSettingActivity（ScrollView -> LinearLayout）兜底：同样插在「通用」正下方
-        val scrollLinear = findScrollLinearContainer(content) ?: return
-        val existing = scrollLinear.findViewWithTag<View>(LEGACY_ROW_TAG)
-        if (existing != null) {
-            existing.findViewWithTag<TextView>("status")?.text = statusShort(activity)
-            return
-        }
-        var insertAt = scrollLinear.childCount
-        for (i in 0 until scrollLinear.childCount) {
-            if (hasTextInView(scrollLinear.getChildAt(i), "通用")) {
-                insertAt = i + 1
-                break
+                }, 0, 0)
+                recycler.viewTreeObserver.addOnGlobalLayoutListener(
+                    ViewTreeObserver.OnGlobalLayoutListener {
+                        if (!activity.isFinishing && !activity.isDestroyed) {
+                            enhanceRenderedRowInTree(recycler, activity)
+                        }
+                    },
+                )
             }
         }
-        scrollLinear.addView(buildLegacyGeneralBelowRow(activity), insertAt)
     }
 
     private fun tryInjectViaLiveAdapter(recycler: ViewGroup, activity: Activity) {
@@ -785,9 +1031,9 @@ object QqSettingsInjector {
             .firstOrNull { it.name == "getAdapter" && it.parameterTypes.isEmpty() }
             ?: return
         val rootAdapter = runCatching { getAdapter.apply { isAccessible = true }.invoke(recycler) }.getOrNull() ?: return
+
         val adapters = ArrayList<Any>(4)
         adapters.add(rootAdapter)
-        // 兼容 ConcatAdapter 包裹子 Adapter 的情况
         for (m in Reflect.instanceMethods(rootAdapter.javaClass)) {
             if (m.parameterTypes.isEmpty() && List::class.java.isAssignableFrom(m.returnType)) {
                 val sub = runCatching { m.apply { isAccessible = true }.invoke(rootAdapter) as? List<*> }.getOrNull()
@@ -795,41 +1041,283 @@ object QqSettingsInjector {
             }
         }
 
-        val loader = activity.classLoader ?: return
+        val loader = rootAdapter.javaClass.classLoader ?: activity.javaClass.classLoader ?: activity.classLoader ?: return
         for (adapter in adapters) {
-            for (f in collectHierarchyFields(adapter.javaClass)) {
-                val raw = runCatching { f.get(adapter) }.getOrNull() ?: continue
-                val injected = when (raw) {
-                    is List<*> -> if (looksLikeMainSettingsGroups(raw)) {
-                        injectIntoFunctionalGroup(raw, activity, loader, null)
-                    } else false
-                    is Array<*> -> {
-                        val list = raw.toList()
-                        if (looksLikeMainSettingsGroups(list)) {
-                            injectIntoFunctionalGroup(list, activity, loader, null)
-                        } else false
+            // 1) 若 Adapter 继承自 ListAdapter（内部通过 AsyncListDiffer 持有 currentList），优先走 getCurrentList + submitList
+            val getCurrentList = Reflect.instanceMethods(adapter.javaClass)
+                .firstOrNull { it.name == "getCurrentList" && it.parameterTypes.isEmpty() }
+            val submitList = Reflect.instanceMethods(adapter.javaClass)
+                .firstOrNull { it.name == "submitList" && it.parameterTypes.size == 1 && List::class.java.isAssignableFrom(it.parameterTypes[0]) }
+            if (getCurrentList != null && submitList != null) {
+                val curList = runCatching { getCurrentList.apply { isAccessible = true }.invoke(adapter) as? List<*> }.getOrNull()
+                if (curList != null && looksLikeFlattenedSettingsItems(curList, activity)) {
+                    val rebuilt = buildFlattenedCopyWithEntry(curList, activity, loader)
+                    if (rebuilt != null && runCatching { submitList.apply { isAccessible = true }.invoke(adapter, rebuilt) }.isSuccess) {
+                        return
                     }
-                    else -> false
                 }
-                if (injected) {
-                    Reflect.instanceMethods(adapter.javaClass)
-                        .firstOrNull { it.name == "notifyDataSetChanged" && it.parameterTypes.isEmpty() }
-                        ?.let { runCatching { it.apply { isAccessible = true }.invoke(adapter) } }
-                    return
+            }
+
+            // 2) 扫描 Adapter 自身及其一层内部委托对象（如 AsyncListDiffer / ConfigManager）的 List / Array 字段
+            val holders = ArrayList<Any>(4)
+            holders.add(adapter)
+            for (f in collectHierarchyFields(adapter.javaClass)) {
+                if (f.type.isPrimitive) continue
+                val sub = runCatching { f.get(adapter) }.getOrNull() ?: continue
+                val n = sub.javaClass.name
+                if ((n.startsWith("com.tencent.") || n.contains("Differ")) && sub !is View && sub !is Collection<*>) {
+                    holders.add(sub)
+                }
+            }
+
+            for (holder in holders) {
+                for (f in collectHierarchyFields(holder.javaClass)) {
+                    val raw = runCatching { f.get(holder) }.getOrNull() ?: continue
+                    when (raw) {
+                        is List<*> -> {
+                            if (looksLikeMainSettingsGroups(raw, activity)) {
+                                if (injectIntoFunctionalGroup(raw, activity, loader, null)) {
+                                    rebindOrNotifyAdapter(adapter, raw)
+                                    return
+                                }
+                            } else if (looksLikeFlattenedSettingsItems(raw, activity)) {
+                                if (injectIntoFlattenedItemsList(holder, f, raw, activity, loader)) {
+                                    notifyAdapterChanged(adapter)
+                                    return
+                                }
+                            }
+                        }
+                        is Array<*> -> {
+                            val list = raw.toList()
+                            if (looksLikeMainSettingsGroups(list, activity)) {
+                                if (injectIntoFunctionalGroup(list, activity, loader, null)) {
+                                    rebindOrNotifyAdapter(adapter, raw)
+                                    return
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
     }
 
+    /** 若 `QUIListItemAdapter` 内部已将所有分组拍平为一维条目列表，直接在「通用」下一位插入克隆条目。 */
+    private fun looksLikeFlattenedSettingsItems(items: List<*>, ctx: Context): Boolean {
+        if (items.size < 4) return false
+        var hasGeneral = false
+        var hasOther = false
+        for (item in items) {
+            if (item == null) continue
+            if (hasLabelDeep(item, ctx, "通用") || hasLabelDeep(item, ctx, "General")) hasGeneral = true
+            if (hasLabelDeep(item, ctx, "消息通知") || hasLabelDeep(item, ctx, "隐私设置") || hasLabelDeep(item, ctx, "模式选择")) {
+                hasOther = true
+            }
+            if (hasGeneral && hasOther) return true
+        }
+        return false
+    }
+
+    private fun buildFlattenedCopyWithEntry(
+        items: List<*>,
+        ctx: Context,
+        loader: ClassLoader,
+    ): ArrayList<Any?>? {
+        val nonNull = items.filterNotNull()
+        for (item in nonNull) {
+            if (item in ownedItems || hasLabelDeep(item, ctx, ENTRY_TITLE)) {
+                updateItemStatusText(item, statusShort(ctx))
+                return null
+            }
+        }
+        var generalIdx = -1
+        var generalSample: Any? = null
+        for (i in items.indices) {
+            val item = items[i] ?: continue
+            if (hasLabelDeep(item, ctx, "通用") || hasLabelDeep(item, ctx, "General")) {
+                generalIdx = i
+                generalSample = item
+                break
+            }
+        }
+        val sample = generalSample ?: return null
+        val created = buildItemFromGeneralSample(sample, nonNull, Any::class.java, ctx, loader, null) ?: return null
+        ownedItems.add(created)
+        val copy = ArrayList<Any?>(items.size + 1)
+        copy.addAll(items.subList(0, generalIdx + 1))
+        copy.add(created)
+        copy.addAll(items.subList(generalIdx + 1, items.size))
+        return copy
+    }
+
+    private fun injectIntoFlattenedItemsList(
+        holder: Any,
+        listField: Field,
+        items: List<*>,
+        ctx: Context,
+        loader: ClassLoader,
+    ): Boolean {
+        val nonNull = items.filterNotNull()
+        for (item in nonNull) {
+            if (item in ownedItems || hasLabelDeep(item, ctx, ENTRY_TITLE)) {
+                updateItemStatusText(item, statusShort(ctx))
+                return true
+            }
+        }
+        var generalIdx = -1
+        var generalSample: Any? = null
+        for (i in items.indices) {
+            val item = items[i] ?: continue
+            if (hasLabelDeep(item, ctx, "通用") || hasLabelDeep(item, ctx, "General")) {
+                generalIdx = i
+                generalSample = item
+                break
+            }
+        }
+        val sample = generalSample ?: return false
+        val created = buildItemFromGeneralSample(sample, nonNull, Any::class.java, ctx, loader, null) ?: return false
+
+        val ok = runCatching {
+            val copy = ArrayList<Any?>(items.size + 1)
+            copy.addAll(items.subList(0, generalIdx + 1))
+            copy.add(created)
+            copy.addAll(items.subList(generalIdx + 1, items.size))
+            if (listField.type.isAssignableFrom(ArrayList::class.java)) {
+                listField.set(holder, copy)
+                true
+            } else {
+                @Suppress("UNCHECKED_CAST")
+                val mut = listField.get(holder) as? MutableList<Any?> ?: return@runCatching false
+                mut.add(generalIdx + 1, created)
+                true
+            }
+        }.getOrDefault(false)
+        if (ok) ownedItems.add(created)
+        return ok
+    }
+
+    private fun rebindOrNotifyAdapter(adapter: Any, groupsSource: Any) {
+        // 若存在接收 Group[] / List 的配置刷新方法，重新触发让 QUI 重算圆角与分割线；否则直接 notifyDataSetChanged
+        for (m in Reflect.instanceMethods(adapter.javaClass)) {
+            if (m.parameterTypes.size == 1 && m.returnType == Void.TYPE) {
+                val p0 = m.parameterTypes[0]
+                if (p0.isInstance(groupsSource)) {
+                    if (runCatching { m.isAccessible = true; m.invoke(adapter, groupsSource) }.isSuccess) {
+                        notifyAdapterChanged(adapter)
+                        return
+                    }
+                }
+            }
+        }
+        notifyAdapterChanged(adapter)
+    }
+
+    private fun notifyAdapterChanged(adapter: Any) {
+        Reflect.instanceMethods(adapter.javaClass)
+            .firstOrNull { it.name == "notifyDataSetChanged" && it.parameterTypes.isEmpty() }
+            ?.let { runCatching { it.apply { isAccessible = true }.invoke(adapter) } }
+    }
+
     /**
-     * 在已渲染的视图树中找到标题为 [ENTRY_TITLE] 的列表项容器：
-     *  - 将左侧图标替换/确认为 [QqKuchiguseIconDrawable]（20dp 单色圆角线稿，与「通用」完全一致）；
-     *  - 刷新右侧「已启用 / 已停用」文字；
-     *  - 直接在行容器上兜底绑定 `OnClickListener`。
+     * 终极保底：若数据层所有反射路径因极端魔改/混淆均未写入，检查屏幕上是否已有「口癖设置」：
+     *  - 若「通用」行位于分组 `LinearLayout` 卡片容器内，直接在该 `LinearLayout` 的「通用」下一位插入同款行；
+     *  - 若是独立 ViewHolder 的 `RecyclerView` 或 `ScrollView`，挂载紧随列表滚动的原生风格卡片，保证 100% 不失联。
      */
+    private fun ensureFallbackIfStillMissing(activity: Activity, decor: ViewGroup) {
+        val existingFallback = decor.findViewWithTag<View>(FALLBACK_VIEW_TAG)
+        if (existingFallback != null) {
+            existingFallback.findViewWithTag<TextView>("status")?.text = statusShort(activity)
+            return
+        }
+        // 数据层已成功渲染上屏则直接返回；若「通用」与下方「隐私」均已在屏上但仍不见「口癖设置」，说明数据层未生效，必须走视图保底
+        val content = activity.findViewById<ViewGroup>(android.R.id.content) ?: decor
+        if (findExactTextView(content, ENTRY_TITLE) != null) {
+            return
+        }
+        val generalTv = findExactTextView(content, "通用")
+        val privacyVisible = findExactTextView(content, "隐私") != null || findExactTextView(content, "隐私设置") != null
+        if (ownedItems.isNotEmpty() && !(generalTv != null && privacyVisible)) {
+            return
+        }
+
+        // 优先找屏幕上「通用」所在的分组垂直 LinearLayout（非 RecyclerView 本身）
+        if (generalTv != null) {
+            var p = generalTv.parent
+            var childUnderGroup: View = generalTv
+            while (p is ViewGroup && p !== content && !p.javaClass.name.contains("RecyclerView")) {
+                if (p is LinearLayout && p.orientation == LinearLayout.VERTICAL && p.childCount >= 2 &&
+                    hasTextInView(p, "消息通知")
+                ) {
+                    val idx = p.indexOfChild(childUnderGroup).let { if (it >= 0) it + 1 else p.childCount }
+                    p.addView(buildQuiDividerView(activity), idx)
+                    p.addView(buildQuiFallbackRow(activity, standaloneCard = false), idx + 1)
+                    Log.i(TAG, "mounted view fallback directly inside 功能 LinearLayout below 通用")
+                    return
+                }
+                childUnderGroup = p
+                p = p.parent
+            }
+        }
+
+        // 老版本 ScrollView -> LinearLayout
+        val scrollLinear = findScrollLinearContainer(content)
+        if (scrollLinear != null) {
+            var insertAt = scrollLinear.childCount
+            for (i in 0 until scrollLinear.childCount) {
+                if (hasTextInView(scrollLinear.getChildAt(i), "通用")) {
+                    insertAt = i + 1
+                    break
+                }
+            }
+            scrollLinear.addView(buildQuiFallbackRow(activity, standaloneCard = true), insertAt)
+            return
+        }
+
+        // 最后兜底：挂载在 RecyclerView 所在容器（向上寻址到支持叠放的 ViewGroup，确保任何自定义刷新容器都不漏挂）
+        val recycler = findViewByClassHint(content, "RecyclerView") as? ViewGroup ?: return
+        var anchor: View = recycler
+        var hostParent = recycler.parent as? ViewGroup
+        while (hostParent != null && hostParent !== content &&
+            hostParent !is LinearLayout && hostParent !is FrameLayout &&
+            hostParent !is RelativeLayout && !hostParent.javaClass.name.contains("ConstraintLayout")
+        ) {
+            anchor = hostParent
+            hostParent = hostParent.parent as? ViewGroup
+        }
+        val parent = hostParent ?: return
+        val card = buildQuiFallbackRow(activity, standaloneCard = true)
+        if (parent is LinearLayout && parent.orientation == LinearLayout.VERTICAL) {
+            val idx = parent.indexOfChild(anchor).coerceAtLeast(0)
+            parent.addView(card, idx)
+        } else {
+            val density = activity.resources.displayMetrics.density
+            val cardSpace = (62 * density).toInt()
+            recycler.clipToPadding = false
+            recycler.setPadding(recycler.paddingLeft, recycler.paddingTop + cardSpace, recycler.paddingRight, recycler.paddingBottom)
+            val topMarginPx = (anchor.top + recycler.paddingTop - cardSpace + (6 * density).toInt()).coerceAtLeast(0)
+            val lp: ViewGroup.MarginLayoutParams = when (parent) {
+                is FrameLayout -> FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+                is RelativeLayout -> RelativeLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+                else -> ViewGroup.MarginLayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            }.apply { topMargin = topMarginPx }
+            parent.addView(card, lp)
+            recycler.viewTreeObserver.addOnScrollChangedListener {
+                val firstChild = recycler.getChildAt(0)
+                if (firstChild != null) {
+                    card.translationY = (firstChild.top - recycler.paddingTop).toFloat().coerceAtMost(0f)
+                }
+            }
+        }
+        Log.i(TAG, "mounted ultimate fallback card on RecyclerView container (${parent.javaClass.simpleName})")
+    }
+
     private fun enhanceRenderedRowInTree(root: View, activity: Activity) {
         val titleTv = findExactTextView(root, ENTRY_TITLE) ?: return
-        // 向上寻找整行容器（QUIListItem 单行高度通常在 44dp~68dp 之间且宽度接近父容器）
+        if (titleTv.rootView?.findViewWithTag<View>(FALLBACK_VIEW_TAG)?.let { hasTextInView(it, ENTRY_TITLE) } == true &&
+            ownedItems.isEmpty()
+        ) {
+            return
+        }
         var rowView: ViewGroup? = null
         var p = titleTv.parent
         var depth = 0
@@ -838,26 +1326,19 @@ object QqSettingsInjector {
                 rowView = p
                 break
             }
-            if (rowView == null && p.childCount >= 2) {
-                rowView = p
-            }
+            if (rowView == null && p.childCount >= 2) rowView = p
             p = p.parent
             depth++
         }
         val row = rowView ?: (titleTv.parent as? ViewGroup) ?: return
 
-        // 挂载我们的自绘 QQ 线稿风图标（仅首次或被 RecyclerView 回收重绑后替换）
         val leftIv = findFirstImageViewBeforeText(row, titleTv)
         if (leftIv != null && leftIv.drawable !is QqKuchiguseIconDrawable) {
             leftIv.visibility = View.VISIBLE
             leftIv.setImageDrawable(QqKuchiguseIconDrawable(activity, sizeDp = 20))
         }
 
-        // 同步右侧副文案（返回设置页时即时反映总开关最新状态）
-        val status = statusShort(activity)
-        updateStatusTextViewInRow(row, titleTv, status)
-
-        // 视图层直接兜底点击打开设置页
+        updateStatusTextViewInRow(row, titleTv, statusShort(activity))
         row.isClickable = true
         row.setOnClickListener { openSettingsSafely(activity) }
     }
@@ -875,14 +1356,12 @@ object QqSettingsInjector {
     private fun findFirstImageViewBeforeText(row: ViewGroup, titleTv: TextView): ImageView? {
         val allImages = ArrayList<ImageView>(3)
         fun collect(v: View) {
-            if (v is ImageView) {
-                allImages.add(v)
-            } else if (v is ViewGroup) {
+            if (v is ImageView) allImages.add(v)
+            else if (v is ViewGroup) {
                 for (i in 0 until v.childCount) collect(v.getChildAt(i))
             }
         }
         collect(row)
-        // 左侧功能图标位于标题左侧（x 较小，排除最右侧的 `>` 箭头 ImageView）
         return allImages.firstOrNull { iv ->
             iv.width <= (36 * row.resources.displayMetrics.density).toInt() || iv.left <= titleTv.left
         }
@@ -903,17 +1382,39 @@ object QqSettingsInjector {
     }
 
     // -------------------------------------------------------------------------
-    // Reflection & Fallback Helpers
+    // Deep Label / String-Resource Inspection & Clone Utilities
     // -------------------------------------------------------------------------
 
-    private fun findGroupItemsArrayField(groupClass: Class<*>): Field? {
-        for (f in collectHierarchyFields(groupClass)) {
-            if (!f.type.isArray) continue
-            val comp = f.type.componentType ?: continue
-            if (comp.isPrimitive || comp == String::class.java || comp == CharSequence::class.java) continue
-            return f
+    private fun hasLabelDeep(obj: Any?, ctx: Context?, target: String, maxDepth: Int = 3, depth: Int = 0): Boolean {
+        val unwrapped = unwrapLazy(obj) ?: return false
+        if (depth > maxDepth) return false
+        if (matchesDirectLabel(unwrapped, ctx, target)) return true
+        for (f in collectHierarchyFields(unwrapped.javaClass)) {
+            if (f.type.isPrimitive) continue
+            val sub = unwrapLazy(runCatching { f.get(unwrapped) }.getOrNull()) ?: continue
+            if (sub is CharSequence || sub is Number || sub is Boolean) continue
+            if (sub.javaClass.name.startsWith("com.tencent.")) {
+                if (hasLabelDeep(sub, ctx, target, maxDepth, depth + 1)) return true
+            }
         }
-        return null
+        return false
+    }
+
+    private fun matchesDirectLabel(obj: Any, ctx: Context?, target: String): Boolean {
+        if (obj is CharSequence) return obj.toString() == target
+        for (f in collectHierarchyFields(obj.javaClass)) {
+            val v = runCatching { f.get(obj) }.getOrNull() ?: continue
+            if (v is CharSequence && v.toString() == target) return true
+            if (ctx != null && v is Int && isStringResMatching(ctx, v, target)) return true
+        }
+        return false
+    }
+
+    private fun isStringResMatching(ctx: Context, resId: Int, target: String): Boolean {
+        // Android 应用自有字符串资源 ID 高字节恒为 0x7f
+        if ((resId ushr 24) != 0x7f) return false
+        val resolved = runCatching { ctx.resources.getString(resId) }.getOrNull() ?: return false
+        return resolved == target
     }
 
     private fun collectHierarchyFields(startClass: Class<*>): List<Field> {
@@ -940,30 +1441,6 @@ object QqSettingsInjector {
             }
             copy
         }.getOrNull()
-    }
-
-    private fun hasLabelInItem(item: Any, target: String, depth: Int = 0): Boolean {
-        if (depth > 2) return false
-        for (f in collectHierarchyFields(item.javaClass)) {
-            if (CharSequence::class.java.isAssignableFrom(f.type)) {
-                val s = runCatching { f.get(item) as? CharSequence }.getOrNull()?.toString()
-                if (s == target) return true
-            } else if (!f.type.isPrimitive && f.type.name.startsWith("com.tencent.mobileqq")) {
-                val sub = runCatching { f.get(item) }.getOrNull() ?: continue
-                if (hasLabelInItem(sub, target, depth + 1)) return true
-            }
-        }
-        return false
-    }
-
-    private fun hasCharSequenceFieldValue(obj: Any, expected: String): Boolean {
-        for (f in collectHierarchyFields(obj.javaClass)) {
-            if (CharSequence::class.java.isAssignableFrom(f.type)) {
-                val v = runCatching { f.get(obj) as? CharSequence }.getOrNull()?.toString()
-                if (v == expected) return true
-            }
-        }
-        return false
     }
 
     private fun resolveFallbackIconRes(ctx: Context): Int {
@@ -1009,25 +1486,46 @@ object QqSettingsInjector {
         return null
     }
 
-    /** 仅用于极老版本 `ScrollView -> LinearLayout` 的同款单行条目。 */
-    private fun buildLegacyGeneralBelowRow(context: Context): View {
+    private fun buildQuiDividerView(context: Context): View {
         val density = context.resources.displayMetrics.density
-        fun dp(v: Int) = (v * density).toInt()
         val isNight = (context.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
             Configuration.UI_MODE_NIGHT_YES
-        val bg = if (isNight) 0xFF1C1C1E.toInt() else Color.WHITE
-        val pressed = if (isNight) 0xFF2C2C2E.toInt() else 0xFFECEEF2.toInt()
+        val h = (0.6f * density).roundToInt().coerceAtLeast(1)
+        return View(context).apply {
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, h).apply {
+                leftMargin = (48 * density).roundToInt()
+            }
+            setBackgroundColor(if (isNight) 0xFF2C2C2E.toInt() else 0xFFEBEBF0.toInt())
+        }
+    }
+
+    /** 100% QQ 原生 QUI 视觉行（带 20dp 自绘单色线稿图标 + 16sp 标题 + 14sp 状态 + 矢量细 `>`）。 */
+    private fun buildQuiFallbackRow(context: Context, standaloneCard: Boolean): View {
+        val density = context.resources.displayMetrics.density
+        fun dp(v: Int) = (v * density).roundToInt()
+        val isNight = (context.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
+            Configuration.UI_MODE_NIGHT_YES
+
+        val cardBg = if (isNight) 0xFF1C1C1E.toInt() else Color.WHITE
+        val pressedBg = if (isNight) 0xFF28282C.toInt() else 0xFFECEEF2.toInt()
         val fg = if (isNight) 0xFFF0F0F2.toInt() else 0xFF1A1A1A.toInt()
         val sub = if (isNight) 0xFF8E8E93.toInt() else 0xFF8C8C93.toInt()
+        val chevronCol = if (isNight) 0xFF636368.toInt() else 0xFFC2C2C7.toInt()
+        val radius = if (standaloneCard) dp(10).toFloat() else 0f
 
-        return LinearLayout(context).apply {
-            tag = LEGACY_ROW_TAG
+        val row = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(16), dp(14), dp(16), dp(14))
             background = StateListDrawable().apply {
-                addState(intArrayOf(android.R.attr.state_pressed), GradientDrawable().apply { setColor(pressed) })
-                addState(intArrayOf(), GradientDrawable().apply { setColor(bg) })
+                addState(
+                    intArrayOf(android.R.attr.state_pressed),
+                    GradientDrawable().apply { cornerRadius = radius; setColor(pressedBg) },
+                )
+                addState(
+                    intArrayOf(),
+                    GradientDrawable().apply { cornerRadius = radius; setColor(cardBg) },
+                )
             }
             setOnClickListener { openSettingsSafely(context) }
 
@@ -1046,13 +1544,24 @@ object QqSettingsInjector {
                 text = statusShort(context)
                 textSize = 14f
                 setTextColor(sub)
-                setPadding(0, 0, dp(6), 0)
+                setPadding(0, 0, dp(8), 0)
             })
-            addView(TextView(context).apply {
-                text = "›"
-                textSize = 18f
-                setTextColor(sub)
+            addView(ImageView(context).apply {
+                setImageDrawable(QuiChevronDrawable(context, pointLeft = false, strokeColor = chevronCol))
             })
+        }
+
+        if (!standaloneCard) {
+            row.tag = FALLBACK_VIEW_TAG
+            return row
+        }
+        return FrameLayout(context).apply {
+            tag = FALLBACK_VIEW_TAG
+            setPadding(dp(16), dp(8), dp(16), dp(4))
+            addView(row, FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ))
         }
     }
 }

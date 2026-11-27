@@ -2,10 +2,22 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 规范与 [语义化版本 2.0.0](https://semver.org/lang/zh-CN/)。
 
+## [1.1.1] - 2026-11-27
+
+### Added
+- **LSPosed 模块设置与桌面应用一键直跳保底入口**：在 `AndroidManifest.xml` 中注册 `de.robv.android.xposed.category.MODULE_SETTINGS`，并在模块引导页（`DebugActivity`）顶部新增「立即跳转打开口癖设置」按钮；通过宿主冷启动 Intent 标记、`onNewIntent` 热启动拦截与前台高优定向广播三路联动，支持直接从 LSPosed 管理器或桌面图标一键拉起 QQ 并打开口癖设置页，彻底杜绝极端情况下宿主 UI 改版导致无法进入配置页的问题。
+
+### Fixed
+- **修复新版 QQNT 设置页「功能 → 通用」下方入口丢失问题**：
+  - 兼容 `Group` 内部使用 `List` / `ArrayList`（而非仅 `Array`）存储子项的结构；
+  - 支持识别 `0x7f......` 整型 `R.string` 字符串资源 ID、`kotlin.Lazy` 延迟包装及泛型擦除后的 `Object` 子配置字段；
+  - 支持沿 `MainSettingFragment` 继承链与成员变量自动发现混淆后的 `ConfigProvider`，并补齐存活 `QUIListItemAdapter`（含 `ListAdapter` / `AsyncListDiffer` 拍平列表）动态补注入与多层级视图兜底。
+- **加强点击回调绑定安全性**：校验 `Function0` 泛型签名并返回 `kotlin.Unit`，避免误覆盖曝光/可见性回调引发异常。
+
 ## [1.1.0] - 2026-11-27
 
 ### Added
-- **QQ 原生设置入口嵌入**：在「QQ → 设置 → 功能 → 通用」正下方原生插入「口癖设置」入口（三重兼容 `ConfigProvider`、`QUIListItemAdapter` 与存活适配器恢复），彻底解决关闭聊天悬浮球后无法再次打开设置界面的问题。
+- **QQ 原生设置入口嵌入**：在「QQ → 设置 → 功能 → 通用」正下方原生插入「口癖设置」入口，解决关闭聊天悬浮球后无法再次打开设置界面的问题。
 - **自绘 QQ 线稿风专属图标**：新增 `QqKuchiguseIconDrawable`，按 QQ 设置页统一的 `20dp` 单色圆角线稿规范绘制猫耳聊天气泡与波浪符图标，支持日夜模式与个性化主题着色。
 - **句末语气词智能处理引擎**：
   - 新增 `TailParticleMode` 三档规则：**不处理跳过（`SKIP`）**、**替换为口癖（`REPLACE`）**、**照常追加（`OFF`）**；

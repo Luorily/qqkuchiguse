@@ -274,6 +274,23 @@ class KuchiguseModuleEntry : XposedModule() {
         } catch (t: Throwable) {
             Log.w(TAG, "activity resource inject hook failed: ${t.message}", t)
         }
+        try {
+            val m = Class.forName("android.app.Instrumentation").getDeclaredMethod(
+                "callActivityOnNewIntent", android.app.Activity::class.java, Intent::class.java,
+            )
+            hook(m).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                .intercept(object : XposedInterface.Hooker {
+                    override fun intercept(chain: XposedInterface.Chain): Any? {
+                        val res = chain.proceed()
+                        val activity = chain.args.getOrNull(0) as? android.app.Activity
+                        val intent = chain.args.getOrNull(1) as? Intent
+                        if (activity != null) ActProxy.checkExternalOpenSettingsIntent(activity, intent)
+                        return res
+                    }
+                })
+        } catch (t: Throwable) {
+            Log.w(TAG, "callActivityOnNewIntent hook failed: ${t.message}")
+        }
     }
 
     private fun hookChatLifecycle(loader: ClassLoader) {
