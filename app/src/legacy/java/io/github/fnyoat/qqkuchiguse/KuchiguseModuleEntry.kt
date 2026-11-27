@@ -218,29 +218,41 @@ class KuchiguseModuleEntry : de.robv.android.xposed.IXposedHookLoadPackage {
     }
 
     private fun hookQqSettingsEntry(loader: ClassLoader) {
+        val clickInstaller: (Method, (Any?) -> Boolean) -> Unit = { clickMethod, handler ->
+            XposedBridge.hookMethod(clickMethod, object : XC_MethodHook() {
+                override fun beforeHookedMethod(clickParam: MethodHookParam) {
+                    if (handler(clickParam.thisObject)) {
+                        clickParam.result = null
+                    }
+                }
+            })
+        }
         try {
-            val methods = QqSettingsInjector.findConfigProviderMethods(loader)
-            for (m in methods) {
+            for (m in QqSettingsInjector.findConfigProviderMethods(loader)) {
                 XposedBridge.hookMethod(m, object : XC_MethodHook() {
                     override fun afterHookedMethod(param: MethodHookParam) {
-                        val ctx = param.args.getOrNull(0) as? Context
                         param.result = QqSettingsInjector.onConfigProviderBuilt(
-                            context = ctx,
+                            thisObj = param.thisObject,
+                            args = param.args ?: emptyArray(),
                             originalResult = param.result,
                             loader = loader,
-                            installClickHook = { clickMethod, handler ->
-                                XposedBridge.hookMethod(clickMethod, object : XC_MethodHook() {
-                                    override fun beforeHookedMethod(clickParam: MethodHookParam) {
-                                        if (handler(clickParam.thisObject)) {
-                                            clickParam.result = null
-                                        }
-                                    }
-                                })
-                            },
+                            installClickHook = clickInstaller,
                         )
                     }
                 })
                 Log.i(TAG, "hooked QQ setting provider: ${m.declaringClass.name}.${m.name}")
+            }
+            for (target in QqSettingsInjector.findQuiAdapterTargets(loader)) {
+                XposedBridge.hookMethod(target, object : XC_MethodHook() {
+                    override fun beforeHookedMethod(param: MethodHookParam) {
+                        QqSettingsInjector.onQuiAdapterGroupsPassed(
+                            args = param.args ?: emptyArray(),
+                            loader = loader,
+                            installClickHook = clickInstaller,
+                        )
+                    }
+                })
+                Log.i(TAG, "hooked QUI adapter target: ${target.declaringClass.simpleName}.${target.name}")
             }
         } catch (t: Throwable) {
             Log.w(TAG, "hookQqSettingsEntry failed: ${t.message}", t)

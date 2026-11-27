@@ -52,16 +52,31 @@ import io.github.fnyoat.qqkuchiguse.config.TailParticleMode
 import io.github.fnyoat.qqkuchiguse.engine.KuchiguseEngine
 import io.github.fnyoat.qqkuchiguse.hook.KuchiguseCore
 import io.github.fnyoat.qqkuchiguse.ui.FlowLayout
+import io.github.fnyoat.qqkuchiguse.ui.QqKuchiguseIconDrawable
 import io.github.fnyoat.qqkuchiguse.ui.SettingsUi
 import java.util.Locale
 
 /**
- * QWish 风格现代多栏分组卡片设置页。
+ * 仿 QQ 原生设置页（QUI）风格的分层设置界面。
  *
- * 运行于宿主 QQ 进程内（由 [ActProxy] 经「QQ → 设置 → Kuchiguse」或聊天悬浮球齿轮拉起），
- * 读写 QQ 自有目录下的 JSON 配置并同步刷新内存缓存，修改后无需重启 QQ 即刻生效。
+ * 主页面采用与 QQ「设置 / 通用」完全一致的灰底无描边白卡 + 缩进细分割线列表，
+ * 各分类点击进入二级子页面（顶栏自动同步宿主 QQ 主题配色，返回键逐级回退并即时保存）。
  */
 class SettingsActivity : Activity() {
+
+    private enum class SubPage(val title: String, val showSaveBtn: Boolean = false) {
+        HOME("口癖设置", false),
+        AFFIXES("前后缀口癖词表", false),
+        TAIL_PARTICLE("句末语气词处理", false),
+        FORMAT("抽签范围与排版", true),
+        REPLACEMENTS("正文词语替换", false),
+        PROBABILITY("命中概率与句长门控", true),
+        IMAGE_CAPTION("图片与表情外显", false),
+        SESSION_SCOPE("会话黑白名单", false),
+        FILTERS("内容安全与屏蔽词", true),
+        FLOAT_STYLE("悬浮球尺寸与隐私", true),
+        TESTER("实时效果检测台", false),
+    }
 
     private companion object {
         const val LOGTAG = "KuchiguseSettings"
@@ -80,38 +95,46 @@ class SettingsActivity : Activity() {
     private var skipSaveOnPause = false
 
     private val mainHandler = Handler(Looper.getMainLooper())
+    private lateinit var topBar: SettingsUi.QuiTopBarHolder
     private lateinit var pageScroll: ScrollView
-    private val tabPages = ArrayList<LinearLayout>(4)
-    private var activeTabIndex = 0
+    private val screenViews = LinkedHashMap<SubPage, View>()
+    private var activeScreen: SubPage = SubPage.HOME
 
-    // 概览页控件
-    private lateinit var heroStatusBadge: TextView
-    private lateinit var heroSummaryTv: TextView
-    private lateinit var enableSwitch: Switch
-    private lateinit var quickFloatSwitch: Switch
-    private lateinit var testerInput: EditText
-    private lateinit var testerRunBtn: TextView
-    private var testerActive = false
-    private var testerOriginal = ""
+    // 主列表行右侧状态摘要 TextView
+    private lateinit var homeEnableSwitch: Switch
+    private lateinit var homeFloatSwitch: Switch
+    private lateinit var sumAffixesTv: TextView
+    private lateinit var sumTailParticleTv: TextView
+    private lateinit var sumFormatTv: TextView
+    private lateinit var sumReplacementsTv: TextView
+    private lateinit var sumProbabilityTv: TextView
+    private lateinit var sumImageCaptionTv: TextView
+    private lateinit var sumSessionScopeTv: TextView
+    private lateinit var sumFiltersTv: TextView
+    private lateinit var sumFloatStyleTv: TextView
 
-    // 口癖与句尾页控件
-    private lateinit var affixSummaryTv: TextView
-    private lateinit var affixListContainer: LinearLayout
-    private lateinit var selectTailModeBar: (Int) -> Unit
+    // 二级子页面控件
+    private lateinit var affixListCard: LinearLayout
+    private lateinit var affixEmptyNote: TextView
+
+    private lateinit var selectTailModeCheck: (Int) -> Unit
     private lateinit var tailModeExampleTv: TextView
-    private lateinit var tailParticlesDetailBox: LinearLayout
+    private lateinit var tailParticlesSection: LinearLayout
     private lateinit var tailParticlesCloud: FlowLayout
-    private lateinit var tailProtectedValueTv: TextView
-    private lateinit var selectScopeBar: (Int) -> Unit
+    private lateinit var tailProtectedRightTv: TextView
+
+    private lateinit var selectScopeCheck: (Int) -> Unit
     private lateinit var allowPrefixSuffixSwitch: Switch
     private lateinit var affixRepeatPenaltyEdit: EditText
-    private lateinit var selectPanguBar: (Int) -> Unit
+    private lateinit var selectPanguCheck: (Int) -> Unit
     private lateinit var affixSpaceLatinSwitch: Switch
     private lateinit var affixTailTildeSwitch: Switch
     private lateinit var botChinesePeriodSwitch: Switch
     private lateinit var lineEndsSentenceSwitch: Switch
 
-    // 概率与替换页控件
+    private lateinit var replacementListCard: LinearLayout
+    private lateinit var replacementEmptyNote: TextView
+
     private lateinit var probabilityEdit: EditText
     private lateinit var lengthGateEdit: EditText
     private lateinit var gradientEdit: EditText
@@ -120,26 +143,31 @@ class SettingsActivity : Activity() {
     private lateinit var stabilityEdit: EditText
     private lateinit var stabilityMinGuaranteedEdit: EditText
     private lateinit var antithesisSwitch: Switch
-    private lateinit var replacementListContainer: LinearLayout
+
     private lateinit var imageDescMasterSwitch: Switch
     private lateinit var imageDescDetailBox: LinearLayout
     private val captionKindValueTvs = mutableMapOf<CaptionKind, TextView>()
-    private val captionKindNoteTvs = mutableMapOf<CaptionKind, TextView>()
-    private lateinit var imageDescPublicContainer: LinearLayout
-    private lateinit var imageDescBaseRowBox: LinearLayout
+    private lateinit var imageDescPublicCard: LinearLayout
+    private lateinit var imageDescBaseRowWrap: LinearLayout
 
-    // 过滤与系统页控件
-    private lateinit var selectSingleModeBar: (Int) -> Unit
-    private lateinit var selectGroupModeBar: (Int) -> Unit
+    private lateinit var selectSingleModeCheck: (Int) -> Unit
+    private lateinit var selectGroupModeCheck: (Int) -> Unit
     private lateinit var sessionListsCountTv: TextView
+
     private lateinit var ignoreUrlSwitch: Switch
     private lateinit var ignoreEmojiSwitch: Switch
     private lateinit var ignoreRandomSwitch: Switch
     private lateinit var blockKeywordsEdit: EditText
-    private lateinit var systemFloatSwitch: Switch
+
+    private lateinit var subFloatSwitch: Switch
     private lateinit var floatSizeEdit: EditText
     private lateinit var floatAlphaEdit: EditText
     private lateinit var hideSessionNumberSwitch: Switch
+
+    private lateinit var testerInput: EditText
+    private lateinit var testerRunBtn: TextView
+    private var testerActive = false
+    private var testerOriginal = ""
 
     private val tailModeOrder = listOf(
         TailParticleMode.SKIP,
@@ -164,17 +192,16 @@ class SettingsActivity : Activity() {
         title = getString(R.string.settings_title)
         configLoad = ConfigBridge.load(ConfigBridge.appFile(this))
         current = (configLoad as? ConfigBridge.Load.Ok)?.cfg ?: KuchiguseConfig()
-        setContentView(buildRootLayout())
+        setContentView(buildRootView())
         loadIntoFields()
     }
 
     override fun onResume() {
         super.onResume()
         skipSaveOnPause = false
-        val latestLoad = ConfigBridge.load(ConfigBridge.appFile(this))
-        if (latestLoad is ConfigBridge.Load.Ok) {
-            // 仅同步外部页面（会话名单页 / 悬浮球快捷面板）可能改动的会话名单与开关，不覆盖本页正在输入的数字框
-            val disk = latestLoad.cfg
+        val latest = ConfigBridge.load(ConfigBridge.appFile(this))
+        if (latest is ConfigBridge.Load.Ok) {
+            val disk = latest.cfg
             current = current.copy(
                 singleWhitelist = disk.singleWhitelist,
                 singleBlacklist = disk.singleBlacklist,
@@ -183,540 +210,377 @@ class SettingsActivity : Activity() {
             )
             if (::sessionListsCountTv.isInitialized) {
                 refreshSessionListCount()
+                refreshHomeSummaries()
             }
         }
     }
 
     override fun onPause() {
         super.onPause()
-        // 离开设置页时自动收拢并落盘文本输入框里的修改，告别「忘记拉到底点保存导致白改」
         if (!skipSaveOnPause && configLoad !is ConfigBridge.Load.Unreadable) {
             collectTextFieldsIntoCurrent()
             persistConfig(showToast = false)
         }
     }
 
+    @Deprecated("Deprecated in Java")
+    override fun onBackPressed() {
+        if (activeScreen != SubPage.HOME) {
+            navigateTo(SubPage.HOME)
+            return
+        }
+        @Suppress("DEPRECATION")
+        super.onBackPressed()
+    }
+
     override fun onDestroy() {
-        detachContentView()
+        runCatching { (findViewById<View>(android.R.id.content) as? ViewGroup)?.removeAllViews() }
         super.onDestroy()
-        if (testerActive) {
-            testerActive = false
-        }
+        testerActive = false
         mainHandler.removeCallbacksAndMessages(null)
-        if (Build.VERSION.SDK_INT >= 21) {
-            val am = getSystemService(android.app.ActivityManager::class.java)
-            if (am != null && am.isLowRamDevice) {
-                System.gc()
-            }
-        }
-    }
-
-    private fun detachContentView() {
-        try {
-            (findViewById<View>(android.R.id.content) as? ViewGroup)?.removeAllViews()
-        } catch (t: Throwable) {
-            Log.w(LOGTAG, "detach content view failed", t)
-        }
     }
 
     // =========================================================================
-    // Root Layout & 4-Tab Navigation
+    // Root Frame & QQ Hierarchical SubPage Navigation
     // =========================================================================
 
-    private fun buildRootLayout(): View {
-        val screen = LinearLayout(this).apply {
+    private fun buildRootView(): View {
+        val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(col(R.color.bg))
         }
 
-        // 1. 顶部栏（返回 + 标题 + 版本胶囊 + 保存按钮）
-        val verBadge = "v" + BuildConfig.VERSION_NAME.ifEmpty { "1.0" }
-        screen.addView(
-            SettingsUi.buildTopBar(
-                activity = this,
-                titleText = getString(R.string.settings_title),
-                badgeText = verBadge,
-                actionText = getString(R.string.save),
-                onAction = { saveExplicitly() },
-            ),
-            LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT),
+        topBar = SettingsUi.buildQuiTopBar(
+            activity = this,
+            initialTitle = SubPage.HOME.title,
+            actionText = getString(R.string.save),
+            onAction = { saveExplicitly() },
+            onBack = {
+                if (activeScreen != SubPage.HOME) navigateTo(SubPage.HOME) else finish()
+            },
         )
+        topBar.actionView.visibility = View.GONE
+        root.addView(topBar.view, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
 
-        // 2. 顶部分类胶囊导航栏（固定在顶部，随时一键切页）
-        val navContainer = LinearLayout(this).apply {
+        val container = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(col(R.color.card))
-            setPadding(dp(14), dp(4), dp(14), dp(10))
+            setPadding(dp(16), dp(4), dp(16), dp(32))
         }
-        val (navBar, _) = SettingsUi.segmentedBar(
-            ctx = this,
-            labels = listOf(
-                getString(R.string.nav_overview),
-                getString(R.string.nav_affix),
-                getString(R.string.nav_prob),
-                getString(R.string.nav_system),
-            ),
-            initialIndex = 0,
-            onSelect = { idx -> switchTab(idx) },
-        )
-        navContainer.addView(navBar, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
-        screen.addView(navContainer, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
-        screen.addView(View(this).apply {
-            setBackgroundColor(col(R.color.divider))
-        }, LinearLayout.LayoutParams(MATCH_PARENT, 1))
 
-        // 3. 页面主体滚动区
-        val pagesHolder = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(14), dp(6), dp(14), dp(28))
-        }
         if (configLoad is ConfigBridge.Load.Unreadable) {
-            pagesHolder.addView(
-                buildUnreadableBanner(),
-                LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(8) },
-            )
+            val warn = SettingsUi.groupCard(this).apply {
+                addView(TextView(this@SettingsActivity).apply {
+                    setText(R.string.config_unreadable_title)
+                    textSize = 15f
+                    typeface = Typeface.DEFAULT_BOLD
+                    setTextColor(col(R.color.danger))
+                })
+                addView(SettingsUi.groupFooterNote(this@SettingsActivity, getString(R.string.config_unreadable_hint)).apply {
+                    setPadding(0, dp(4), 0, 0)
+                })
+            }
+            container.addView(warn, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(10) })
         }
 
-        tabPages.clear()
-        tabPages.add(buildOverviewTab())
-        tabPages.add(buildAffixAndTailTab())
-        tabPages.add(buildProbAndReplaceTab())
-        tabPages.add(buildScopeAndSystemTab())
+        screenViews[SubPage.HOME] = buildHomePage()
+        screenViews[SubPage.AFFIXES] = buildAffixesSubPage()
+        screenViews[SubPage.TAIL_PARTICLE] = buildTailParticleSubPage()
+        screenViews[SubPage.FORMAT] = buildFormatSubPage()
+        screenViews[SubPage.REPLACEMENTS] = buildReplacementsSubPage()
+        screenViews[SubPage.PROBABILITY] = buildProbabilitySubPage()
+        screenViews[SubPage.IMAGE_CAPTION] = buildImageCaptionSubPage()
+        screenViews[SubPage.SESSION_SCOPE] = buildSessionScopeSubPage()
+        screenViews[SubPage.FILTERS] = buildFiltersSubPage()
+        screenViews[SubPage.FLOAT_STYLE] = buildFloatStyleSubPage()
+        screenViews[SubPage.TESTER] = buildTesterSubPage()
 
-        tabPages.forEachIndexed { idx, page ->
-            page.visibility = if (idx == 0) View.VISIBLE else View.GONE
-            pagesHolder.addView(page, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+        screenViews.forEach { (page, view) ->
+            view.visibility = if (page == SubPage.HOME) View.VISIBLE else View.GONE
+            container.addView(view, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
         }
 
         pageScroll = ScrollView(this).apply {
             isFillViewport = true
             overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
-            addView(pagesHolder, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+            addView(container, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
         }
-        screen.addView(pageScroll, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
-        return screen
+        root.addView(pageScroll, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
+        return root
     }
 
-    private fun switchTab(index: Int) {
-        if (index == activeTabIndex) return
-        // 切页前先把输入框里的数字收进 current，使实时检测器等立刻拿到最新参数
+    private fun navigateTo(target: SubPage) {
+        if (target == activeScreen) return
+        // 离开子页面时自动收拢并保存输入框改动
         collectTextFieldsIntoCurrent()
-        activeTabIndex = index
-        tabPages.forEachIndexed { i, page ->
-            page.visibility = if (i == index) View.VISIBLE else View.GONE
+        persistConfig(showToast = false)
+
+        activeScreen = target
+        topBar.titleView.text = target.title
+        topBar.actionView.visibility = if (target.showSaveBtn) View.VISIBLE else View.GONE
+
+        screenViews.forEach { (p, v) ->
+            v.visibility = if (p == target) View.VISIBLE else View.GONE
+        }
+        if (target == SubPage.HOME) {
+            refreshHomeSummaries()
         }
         pageScroll.scrollTo(0, 0)
-        if (index == 0) refreshHeroSummary()
-    }
-
-    private fun buildUnreadableBanner(): View {
-        val card = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(14), dp(12), dp(14), dp(12))
-            background = SettingsUi.roundedBg(0x28FF9800, dp(14).toFloat(), 0x55FF9800)
-        }
-        card.addView(TextView(this).apply {
-            setText(R.string.config_unreadable_title)
-            textSize = 14f
-            typeface = Typeface.DEFAULT_BOLD
-            setTextColor(col(R.color.text_primary))
-        })
-        card.addView(TextView(this).apply {
-            setText(R.string.config_unreadable_hint)
-            textSize = 12f
-            setTextColor(col(R.color.text_secondary))
-            setPadding(0, dp(3), 0, 0)
-        })
-        return card
     }
 
     // =========================================================================
-    // Tab 0: 概览与实时检测台
+    // Home Page (100% Native QQ Settings Group List Style)
     // =========================================================================
 
-    private fun buildOverviewTab(): LinearLayout {
+    private fun buildHomePage(): View {
         val page = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         val fullLp = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT)
 
-        // 1) 状态与快捷核心开关卡片
-        page.addView(SettingsUi.sectionHeader(this, getString(R.string.general_section)), fullLp)
-        val heroCard = SettingsUi.groupCard(this)
-
-        val statusHeader = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, 0, 0, dp(6))
-        }
-        val statusCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        val badgeRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        heroStatusBadge = TextView(this).apply {
-            textSize = 12f
-            typeface = Typeface.DEFAULT_BOLD
-            setPadding(dp(10), dp(3), dp(10), dp(3))
-        }
-        badgeRow.addView(heroStatusBadge)
-        statusCol.addView(badgeRow)
-
-        heroSummaryTv = TextView(this).apply {
-            textSize = 12.5f
-            setTextColor(col(R.color.text_secondary))
-            setPadding(0, dp(6), 0, 0)
-        }
-        statusCol.addView(heroSummaryTv)
-        statusHeader.addView(statusCol, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
-        heroCard.addView(statusHeader, fullLp)
-
-        heroCard.addView(TextView(this).apply {
-            setText(R.string.qq_setting_entry_tip)
-            textSize = 11.5f
-            setTextColor(col(R.color.accent))
-            setPadding(dp(10), dp(7), dp(10), dp(7))
-            background = SettingsUi.roundedBg(col(R.color.accent_wash), dp(9).toFloat())
-        }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(4); bottomMargin = dp(4) })
-
-        heroCard.addView(SettingsUi.cardDivider(this))
-
-        val (enableRow, masterSw) = SettingsUi.switchItemRow(
+        // 分组 1：基础开关
+        page.addView(SettingsUi.sectionHeader(this, "基础"), fullLp)
+        val baseGroup = SettingsUi.quiGroupCard(this)
+        val (enableRow, masterSw) = SettingsUi.quiSwitchRow(
             ctx = this,
             title = getString(R.string.enable_module),
-            subtitle = getString(R.string.enable_module_hint),
+            leftIcon = QqKuchiguseIconDrawable(this, 20),
             initial = current.enabled,
         ) { checked ->
-            if (isBindingUi) return@switchItemRow
+            if (isBindingUi) return@quiSwitchRow
             current = current.copy(enabled = checked)
-            refreshHeroSummary()
             persistConfig(showToast = false)
         }
-        enableSwitch = masterSw
-        heroCard.addView(enableRow, fullLp)
+        homeEnableSwitch = masterSw
+        baseGroup.addView(enableRow, fullLp)
+        baseGroup.addView(SettingsUi.quiIndentedDivider(this, leftIndentDp = 48))
 
-        heroCard.addView(SettingsUi.cardDivider(this))
-
-        val (floatRow, qFloatSw) = SettingsUi.switchItemRow(
+        val (floatRow, fSw) = SettingsUi.quiSwitchRow(
             ctx = this,
             title = getString(R.string.float_enable),
             subtitle = getString(R.string.float_enable_hint),
             initial = current.floatEnabled,
         ) { checked ->
-            if (isBindingUi) return@switchItemRow
+            if (isBindingUi) return@quiSwitchRow
             updateFloatEnabled(checked)
         }
-        quickFloatSwitch = qFloatSw
-        heroCard.addView(floatRow, fullLp)
-        page.addView(heroCard, fullLp)
+        homeFloatSwitch = fSw
+        baseGroup.addView(floatRow, fullLp)
+        page.addView(baseGroup, fullLp)
 
-        // 2) 实时效果检测台卡片
-        page.addView(SettingsUi.sectionHeader(this, getString(R.string.tester_section)), fullLp)
-        val testerCard = SettingsUi.groupCard(this)
-        testerCard.addView(captionText(getString(R.string.tester_hint)), fullLp)
+        // 分组 2：改写规则
+        page.addView(SettingsUi.sectionHeader(this, "改写规则"), fullLp)
+        val ruleGroup = SettingsUi.quiGroupCard(this)
 
-        testerInput = SettingsUi.styledInput(
-            ctx = this,
-            singleLine = false,
-            hintText = getString(R.string.tester_placeholder),
-        ).apply {
-            minLines = 3
-            setShowSoftInputOnFocus(true)
-        }
-        testerCard.addView(
-            testerInput,
-            LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(8) },
-        )
+        val (affixNav, affixVal) = SettingsUi.quiNavRow(this, "前后缀口癖词表") { navigateTo(SubPage.AFFIXES) }
+        sumAffixesTv = affixVal
+        ruleGroup.addView(affixNav, fullLp)
+        ruleGroup.addView(SettingsUi.quiIndentedDivider(this))
 
-        // 快捷示例填充胶囊
-        val sampleCloud = FlowLayout(this, hGapPx = dp(6), vGapPx = dp(6)).apply {
-            setPadding(0, dp(8), 0, dp(4))
-        }
-        for (sample in QUICK_SAMPLES) {
-            sampleCloud.addView(SettingsUi.chipView(this, sample, accentStyle = false) {
-                if (testerActive) cancelTester()
-                testerInput.setText(sample)
-                testerInput.setSelection(sample.length)
-                runTester()
-            })
-        }
-        testerCard.addView(sampleCloud, fullLp)
+        val (tailNav, tailVal) = SettingsUi.quiNavRow(this, "句末语气词处理") { navigateTo(SubPage.TAIL_PARTICLE) }
+        sumTailParticleTv = tailVal
+        ruleGroup.addView(tailNav, fullLp)
+        ruleGroup.addView(SettingsUi.quiIndentedDivider(this))
 
-        testerRunBtn = SettingsUi.actionButton(this, getString(R.string.tester_run), filled = true) {
-            runTester()
+        val (fmtNav, fmtVal) = SettingsUi.quiNavRow(this, "抽签范围与排版") { navigateTo(SubPage.FORMAT) }
+        sumFormatTv = fmtVal
+        ruleGroup.addView(fmtNav, fullLp)
+        ruleGroup.addView(SettingsUi.quiIndentedDivider(this))
+
+        val (repNav, repVal) = SettingsUi.quiNavRow(this, "正文词语替换") { navigateTo(SubPage.REPLACEMENTS) }
+        sumReplacementsTv = repVal
+        ruleGroup.addView(repNav, fullLp)
+        page.addView(ruleGroup, fullLp)
+
+        // 分组 3：概率与外显
+        page.addView(SettingsUi.sectionHeader(this, "概率与外显"), fullLp)
+        val probGroup = SettingsUi.quiGroupCard(this)
+
+        val (probNav, probVal) = SettingsUi.quiNavRow(this, "命中概率与句长门控") { navigateTo(SubPage.PROBABILITY) }
+        sumProbabilityTv = probVal
+        probGroup.addView(probNav, fullLp)
+        probGroup.addView(SettingsUi.quiIndentedDivider(this))
+
+        val (capNav, capVal) = SettingsUi.quiNavRow(this, "图片与表情外显") { navigateTo(SubPage.IMAGE_CAPTION) }
+        sumImageCaptionTv = capVal
+        probGroup.addView(capNav, fullLp)
+        page.addView(probGroup, fullLp)
+
+        // 分组 4：过滤与会话
+        page.addView(SettingsUi.sectionHeader(this, "过滤与会话"), fullLp)
+        val scopeGroup = SettingsUi.quiGroupCard(this)
+
+        val (sessNav, sessVal) = SettingsUi.quiNavRow(this, "会话黑白名单") { navigateTo(SubPage.SESSION_SCOPE) }
+        sumSessionScopeTv = sessVal
+        scopeGroup.addView(sessNav, fullLp)
+        scopeGroup.addView(SettingsUi.quiIndentedDivider(this))
+
+        val (fltNav, fltVal) = SettingsUi.quiNavRow(this, "内容安全与屏蔽词") { navigateTo(SubPage.FILTERS) }
+        sumFiltersTv = fltVal
+        scopeGroup.addView(fltNav, fullLp)
+        scopeGroup.addView(SettingsUi.quiIndentedDivider(this))
+
+        val (fStyleNav, fStyleVal) = SettingsUi.quiNavRow(this, "悬浮球尺寸与隐私") { navigateTo(SubPage.FLOAT_STYLE) }
+        sumFloatStyleTv = fStyleVal
+        scopeGroup.addView(fStyleNav, fullLp)
+        page.addView(scopeGroup, fullLp)
+
+        // 分组 5：调试与系统
+        page.addView(SettingsUi.sectionHeader(this, "工具与关于"), fullLp)
+        val sysGroup = SettingsUi.quiGroupCard(this)
+
+        val (testNav, _) = SettingsUi.quiNavRow(this, "实时效果检测台", rightValue = "测试预览") {
+            navigateTo(SubPage.TESTER)
         }
-        testerCard.addView(
-            testerRunBtn,
-            LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(8) },
-        )
-        page.addView(testerCard, fullLp)
+        sysGroup.addView(testNav, fullLp)
+        sysGroup.addView(SettingsUi.quiIndentedDivider(this))
+
+        val (reloadNav, _) = SettingsUi.quiNavRow(this, getString(R.string.reload_config_label)) {
+            reloadFromDisk()
+        }
+        sysGroup.addView(reloadNav, fullLp)
+        sysGroup.addView(SettingsUi.quiIndentedDivider(this))
+
+        val verName = "v" + BuildConfig.VERSION_NAME.ifEmpty { "1.0" }
+        val (aboutNav, _) = SettingsUi.quiNavRow(this, getString(R.string.about_label), rightValue = verName) {
+            showAboutDialog()
+        }
+        sysGroup.addView(aboutNav, fullLp)
+        sysGroup.addView(SettingsUi.quiIndentedDivider(this))
+
+        val (resetNav, _) = SettingsUi.quiNavRow(this, getString(R.string.reset_config_label), danger = true) {
+            confirmResetConfig()
+        }
+        sysGroup.addView(resetNav, fullLp)
+        page.addView(sysGroup, fullLp)
+
         return page
+    }
+
+    private fun refreshHomeSummaries() {
+        if (!::sumAffixesTv.isInitialized) return
+        sumAffixesTv.text = if (current.affixes.isEmpty()) "未配置" else "${current.affixes.size} 条口癖"
+        sumTailParticleTv.text = when (current.tailParticleMode) {
+            TailParticleMode.SKIP -> getString(R.string.tail_mode_skip)
+            TailParticleMode.REPLACE -> getString(R.string.tail_mode_replace)
+            TailParticleMode.OFF -> getString(R.string.tail_mode_off)
+        }
+        sumFormatTv.text = if (current.scope == Scope.WHOLE_MESSAGE) "整条统一" else "逐句抽签"
+        sumReplacementsTv.text = if (current.replacements.isEmpty()) "未配置" else "${current.replacements.size} 条规则"
+        sumProbabilityTv.text = if (current.maxLength > 0) "门槛 ${current.maxLength} 字" else "全句长"
+        sumImageCaptionTv.text = if (current.imageDescMode != ImageDescMode.OFF) "已开启" else "已关闭"
+
+        val totalSessions = current.singleWhitelist.size + current.singleBlacklist.size +
+            current.groupWhitelist.size + current.groupBlacklist.size
+        sumSessionScopeTv.text = if (totalSessions > 0) "共 $totalSessions 个会话" else {
+            if (current.singleListMode == ListMode.WHITELIST) "单聊白名单" else "单聊黑名单"
+        }
+
+        val protCount = listOf(current.ignoreUrl, current.ignoreEmoji, current.ignoreRandomLike).count { it }
+        sumFiltersTv.text = if (current.blockKeywords.isNotEmpty()) {
+            "$protCount 项保护 · ${current.blockKeywords.size} 屏蔽词"
+        } else {
+            "$protCount 项保护"
+        }
+        sumFloatStyleTv.text = "${current.floatSizeDp}dp · ${(current.floatAlpha * 100).toInt()}%"
     }
 
     private fun updateFloatEnabled(checked: Boolean) {
         current = current.copy(floatEnabled = checked)
         isBindingUi = true
-        if (::quickFloatSwitch.isInitialized) quickFloatSwitch.isChecked = checked
-        if (::systemFloatSwitch.isInitialized) systemFloatSwitch.isChecked = checked
+        if (::homeFloatSwitch.isInitialized) homeFloatSwitch.isChecked = checked
+        if (::subFloatSwitch.isInitialized) subFloatSwitch.isChecked = checked
         isBindingUi = false
-        refreshHeroSummary()
         persistConfig(showToast = false)
     }
 
-    private fun refreshHeroSummary() {
-        if (!::heroStatusBadge.isInitialized) return
-        val active = current.enabled
-        heroStatusBadge.text = getString(if (active) R.string.status_active else R.string.status_paused)
-        heroStatusBadge.setTextColor(col(if (active) R.color.ok else R.color.danger))
-        heroStatusBadge.background = SettingsUi.roundedBg(
-            col(if (active) R.color.ok_wash else R.color.danger_wash),
-            dp(99).toFloat(),
-        )
-
-        val tailLabel = when (current.tailParticleMode) {
-            TailParticleMode.SKIP -> getString(R.string.tail_mode_skip)
-            TailParticleMode.REPLACE -> getString(R.string.tail_mode_replace)
-            TailParticleMode.OFF -> getString(R.string.tail_mode_off)
-        }
-        val floatState = if (current.floatEnabled) "开启" else "隐藏"
-        heroSummaryTv.text = "已配 ${current.affixes.size} 条口癖 · 句末语气词：$tailLabel · 悬浮球：$floatState"
-    }
-
     // =========================================================================
-    // Tab 1: 口癖词表与句末语气词规则
+    // SubPage 1: 前后缀口癖词表
     // =========================================================================
 
-    private fun buildAffixAndTailTab(): LinearLayout {
+    private fun buildAffixesSubPage(): View {
         val page = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         val fullLp = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT)
 
-        // 1) 前后缀词表卡片
-        page.addView(SettingsUi.sectionHeader(this, getString(R.string.affix_section)), fullLp)
-        val affixCard = SettingsUi.groupCard(this)
-        affixSummaryTv = captionText("")
-        affixCard.addView(affixSummaryTv, fullLp)
+        page.addView(SettingsUi.sectionHeader(this, "当前口癖列表（点击条目可编辑）"), fullLp)
+        affixListCard = SettingsUi.quiGroupCard(this)
+        page.addView(affixListCard, fullLp)
 
-        affixListContainer = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        affixCard.addView(
-            affixListContainer,
-            LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(6) },
-        )
-        affixCard.addView(
-            SettingsUi.actionButton(this, getString(R.string.add_affix), filled = false) {
+        affixEmptyNote = SettingsUi.groupFooterNote(this, getString(R.string.affix_empty))
+        page.addView(affixEmptyNote, fullLp)
+        page.addView(SettingsUi.groupFooterNote(this, getString(R.string.affix_note)), fullLp)
+
+        page.addView(
+            SettingsUi.actionButton(this, getString(R.string.add_affix), filled = true) {
                 showAffixEditor(null)
             },
-            LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(10) },
+            LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(12) },
         )
-        page.addView(affixCard, fullLp)
+        return page
+    }
 
-        // 2) 句末语气词新规则卡片（核心新增功能！）
-        page.addView(SettingsUi.sectionHeader(this, getString(R.string.tail_particle_section)), fullLp)
-        val tailCard = SettingsUi.groupCard(this)
-        tailCard.addView(captionText(getString(R.string.tail_particle_hint)), fullLp)
+    // =========================================================================
+    // SubPage 2: 句末语气词处理
+    // =========================================================================
 
-        val (tailBar, applyTailSelection) = SettingsUi.segmentedBar(
+    private fun buildTailParticleSubPage(): View {
+        val page = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val fullLp = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT)
+
+        page.addView(SettingsUi.sectionHeader(this, "遇到句末语气词时"), fullLp)
+        val (modeCard, applyModeCheck) = SettingsUi.quiCheckGroupCard(
             ctx = this,
-            labels = listOf(
-                getString(R.string.tail_mode_skip),
-                getString(R.string.tail_mode_replace),
-                getString(R.string.tail_mode_off),
+            items = listOf(
+                getString(R.string.tail_mode_skip) to "保留原句末尾语气词与情绪，不再额外追加后缀口癖",
+                getString(R.string.tail_mode_replace) to "将句尾语气词（含单字叠词）直接替换为抽中的后缀口癖",
+                getString(R.string.tail_mode_off) to "忽略句末语气词，照常在其后追加口癖",
             ),
             initialIndex = tailModeOrder.indexOf(current.tailParticleMode).coerceAtLeast(0),
         ) { idx ->
-            if (isBindingUi) return@segmentedBar
-            val nextMode = tailModeOrder[idx]
-            current = current.copy(tailParticleMode = nextMode)
+            if (isBindingUi) return@quiCheckGroupCard
+            current = current.copy(tailParticleMode = tailModeOrder[idx])
             refreshTailParticleUi()
-            refreshHeroSummary()
             persistConfig(showToast = false)
         }
-        selectTailModeBar = applyTailSelection
-        tailCard.addView(
-            tailBar,
-            LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(8) },
-        )
+        selectTailModeCheck = applyModeCheck
+        page.addView(modeCard, fullLp)
 
-        tailModeExampleTv = TextView(this).apply {
-            textSize = 12f
-            setTextColor(col(R.color.accent))
-            setPadding(dp(10), dp(7), dp(10), dp(7))
-            background = SettingsUi.roundedBg(col(R.color.accent_wash), dp(9).toFloat())
-        }
-        tailCard.addView(
-            tailModeExampleTv,
-            LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(8) },
-        )
+        tailModeExampleTv = SettingsUi.groupFooterNote(this, "")
+        page.addView(tailModeExampleTv, fullLp)
 
-        tailParticlesDetailBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        tailParticlesDetailBox.addView(SettingsUi.cardDivider(this))
+        tailParticlesSection = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        tailParticlesSection.addView(SettingsUi.sectionHeader(this, getString(R.string.tail_particles_label)), fullLp)
 
-        val cloudHeader = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        cloudHeader.addView(TextView(this).apply {
-            setText(R.string.tail_particles_label)
-            textSize = 12.5f
-            typeface = Typeface.DEFAULT_BOLD
-            setTextColor(col(R.color.text_secondary))
-        }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
-        cloudHeader.addView(TextView(this).apply {
-            setText(R.string.tail_particle_reset)
-            textSize = 12f
-            setTextColor(col(R.color.accent))
-            setPadding(dp(8), dp(4), dp(2), dp(4))
-            setOnClickListener {
-                current = current.copy(tailParticles = KuchiguseConfig.DEFAULT_TAIL_PARTICLES)
-                refreshTailParticleUi()
-                persistConfig(showToast = false)
-            }
-        })
-        tailParticlesDetailBox.addView(cloudHeader, fullLp)
+        val cloudCard = SettingsUi.groupCard(this)
+        tailParticlesCloud = FlowLayout(this, hGapPx = dp(8), vGapPx = dp(8))
+        cloudCard.addView(tailParticlesCloud, fullLp)
+        tailParticlesSection.addView(cloudCard, fullLp)
 
-        tailParticlesCloud = FlowLayout(this, hGapPx = dp(6), vGapPx = dp(6)).apply {
-            setPadding(0, dp(8), 0, dp(4))
-        }
-        tailParticlesDetailBox.addView(tailParticlesCloud, fullLp)
-
-        tailParticlesDetailBox.addView(SettingsUi.cardDivider(this))
-        val (protRow, protValTv) = SettingsUi.navRow(
+        tailParticlesSection.addView(SettingsUi.sectionHeader(this, "词表维护与防误伤保护"), fullLp)
+        val maintGroup = SettingsUi.quiGroupCard(this)
+        val (protRow, protRight) = SettingsUi.quiNavRow(
             ctx = this,
             title = getString(R.string.tail_protected_row_title),
-            subtitle = getString(R.string.tail_protected_row_sub, current.tailProtectedWords.size),
-            rightValue = "管理",
-            onClick = { showTailProtectedDialog() },
-        )
-        // 用 protRow 内部副标题动态更新保护词数
-        tailProtectedValueTv = (protRow.getChildAt(0) as LinearLayout).getChildAt(1) as TextView
-        protValTv.text = "管理"
-        tailParticlesDetailBox.addView(protRow, fullLp)
-
-        tailCard.addView(tailParticlesDetailBox, fullLp)
-        page.addView(tailCard, fullLp)
-
-        // 3) 抽签与排版细节卡片
-        page.addView(SettingsUi.sectionHeader(this, "抽签范围与排版细节"), fullLp)
-        val formatCard = SettingsUi.groupCard(this)
-
-        formatCard.addView(fieldTitle(getString(R.string.scope_label)), fullLp)
-        val (scopeBar, applyScopeSelection) = SettingsUi.segmentedBar(
-            ctx = this,
-            labels = listOf(getString(R.string.scope_sentence), getString(R.string.scope_whole)),
-            initialIndex = if (current.scope == Scope.WHOLE_MESSAGE) 1 else 0,
-        ) { idx ->
-            if (isBindingUi) return@segmentedBar
-            current = current.copy(scope = if (idx == 1) Scope.WHOLE_MESSAGE else Scope.PER_SENTENCE)
-            persistConfig(showToast = false)
+            subtitle = "保护「网吧、酒吧、干嘛」等实词不被当作语气词跳过或替换",
+            rightValue = "${current.tailProtectedWords.size} 个",
+        ) {
+            showTailProtectedDialog()
         }
-        selectScopeBar = applyScopeSelection
-        formatCard.addView(
-            scopeBar,
-            LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(6) },
-        )
+        tailProtectedRightTv = protRight
+        maintGroup.addView(protRow, fullLp)
+        maintGroup.addView(SettingsUi.quiIndentedDivider(this))
 
-        formatCard.addView(SettingsUi.cardDivider(this))
-        val (mixRow, mixSw) = SettingsUi.switchItemRow(
+        val (resetParticlesRow, _) = SettingsUi.quiNavRow(
             ctx = this,
-            title = getString(R.string.affix_mix_kinds_label),
-            subtitle = getString(R.string.affix_mix_kinds_hint),
-            initial = current.allowPrefixSuffixTogether,
-        ) { checked ->
-            if (isBindingUi) return@switchItemRow
-            current = current.copy(allowPrefixSuffixTogether = checked)
+            title = getString(R.string.tail_particle_reset),
+            showChevron = false,
+        ) {
+            current = current.copy(tailParticles = KuchiguseConfig.DEFAULT_TAIL_PARTICLES)
+            refreshTailParticleUi()
             persistConfig(showToast = false)
+            Toast.makeText(this, "已恢复默认语气词表", Toast.LENGTH_SHORT).show()
         }
-        allowPrefixSuffixSwitch = mixSw
-        formatCard.addView(mixRow, fullLp)
+        maintGroup.addView(resetParticlesRow, fullLp)
+        tailParticlesSection.addView(maintGroup, fullLp)
 
-        formatCard.addView(SettingsUi.cardDivider(this))
-        formatCard.addView(fieldTitle(getString(R.string.affix_repeat_penalty_label)), fullLp)
-        affixRepeatPenaltyEdit = SettingsUi.styledInput(
-            ctx = this,
-            inputTypeFlags = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL,
-        )
-        formatCard.addView(
-            affixRepeatPenaltyEdit,
-            LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(4) },
-        )
-        formatCard.addView(captionText(getString(R.string.affix_repeat_penalty_hint)), fullLp)
-
-        formatCard.addView(SettingsUi.cardDivider(this))
-        formatCard.addView(fieldTitle(getString(R.string.pangu_label)), fullLp)
-        val (panguBar, applyPanguSelection) = SettingsUi.segmentedBar(
-            ctx = this,
-            labels = listOf(
-                getString(R.string.pangu_mode_off),
-                getString(R.string.pangu_mode_affix),
-                getString(R.string.pangu_mode_whole),
-            ),
-            initialIndex = panguOrder.indexOf(current.panguMode).coerceAtLeast(0),
-        ) { idx ->
-            if (isBindingUi) return@segmentedBar
-            current = current.copy(panguMode = panguOrder[idx])
-            persistConfig(showToast = false)
-        }
-        selectPanguBar = applyPanguSelection
-        formatCard.addView(
-            panguBar,
-            LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(6) },
-        )
-        formatCard.addView(captionText(getString(R.string.pangu_hint)), fullLp)
-
-        formatCard.addView(SettingsUi.cardDivider(this))
-        val (latinRow, latinSw) = SettingsUi.switchItemRow(
-            ctx = this,
-            title = getString(R.string.affix_space_latin_latin_label),
-            subtitle = getString(R.string.affix_space_latin_latin_hint),
-            initial = current.affixSpaceLatinLatin,
-        ) { checked ->
-            if (isBindingUi) return@switchItemRow
-            current = current.copy(affixSpaceLatinLatin = checked)
-            persistConfig(showToast = false)
-        }
-        affixSpaceLatinSwitch = latinSw
-        formatCard.addView(latinRow, fullLp)
-
-        formatCard.addView(SettingsUi.cardDivider(this))
-        val (tildeRow, tildeSw) = SettingsUi.switchItemRow(
-            ctx = this,
-            title = getString(R.string.affix_tail_tilde_label),
-            subtitle = getString(R.string.affix_tail_tilde_hint),
-            initial = current.affixTailTilde,
-        ) { checked ->
-            if (isBindingUi) return@switchItemRow
-            current = current.copy(affixTailTilde = checked)
-            persistConfig(showToast = false)
-        }
-        affixTailTildeSwitch = tildeSw
-        formatCard.addView(tildeRow, fullLp)
-
-        formatCard.addView(SettingsUi.cardDivider(this))
-        val (botRow, botSw) = SettingsUi.switchItemRow(
-            ctx = this,
-            title = getString(R.string.bot_chinese_period_label),
-            subtitle = getString(R.string.bot_chinese_period_hint),
-            initial = current.botChinesePeriod,
-        ) { checked ->
-            if (isBindingUi) return@switchItemRow
-            current = current.copy(botChinesePeriod = checked)
-            persistConfig(showToast = false)
-        }
-        botChinesePeriodSwitch = botSw
-        formatCard.addView(botRow, fullLp)
-
-        formatCard.addView(SettingsUi.cardDivider(this))
-        val (lineEndRow, lineEndSw) = SettingsUi.switchItemRow(
-            ctx = this,
-            title = getString(R.string.line_ends_sentence_label),
-            subtitle = getString(R.string.line_ends_sentence_hint),
-            initial = current.lineEndsSentence,
-        ) { checked ->
-            if (isBindingUi) return@switchItemRow
-            current = current.copy(lineEndsSentence = checked)
-            persistConfig(showToast = false)
-        }
-        lineEndsSentenceSwitch = lineEndSw
-        formatCard.addView(lineEndRow, fullLp)
-
-        page.addView(formatCard, fullLp)
+        page.addView(tailParticlesSection, fullLp)
         return page
     }
 
@@ -730,8 +594,8 @@ class SettingsActivity : Activity() {
                 TailParticleMode.OFF -> R.string.tail_example_off
             },
         )
-        tailParticlesDetailBox.visibility = if (mode == TailParticleMode.OFF) View.GONE else View.VISIBLE
-        tailProtectedValueTv.text = getString(R.string.tail_protected_row_sub, current.tailProtectedWords.size)
+        tailParticlesSection.visibility = if (mode == TailParticleMode.OFF) View.GONE else View.VISIBLE
+        tailProtectedRightTv.text = "${current.tailProtectedWords.size} 个"
 
         tailParticlesCloud.removeAllViews()
         for (p in current.tailParticles) {
@@ -746,22 +610,569 @@ class SettingsActivity : Activity() {
         })
     }
 
+    // =========================================================================
+    // SubPage 3: 抽签范围与排版细节
+    // =========================================================================
+
+    private fun buildFormatSubPage(): View {
+        val page = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val fullLp = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT)
+
+        page.addView(SettingsUi.sectionHeader(this, getString(R.string.scope_label)), fullLp)
+        val (scopeCard, applyScope) = SettingsUi.quiCheckGroupCard(
+            ctx = this,
+            items = listOf(
+                getString(R.string.scope_sentence) to "每句话独立随机抽取一条口癖",
+                getString(R.string.scope_whole) to "整条消息抽一次，所有命中分句共用同一个口癖",
+            ),
+            initialIndex = if (current.scope == Scope.WHOLE_MESSAGE) 1 else 0,
+        ) { idx ->
+            if (isBindingUi) return@quiCheckGroupCard
+            current = current.copy(scope = if (idx == 1) Scope.WHOLE_MESSAGE else Scope.PER_SENTENCE)
+            persistConfig(showToast = false)
+        }
+        selectScopeCheck = applyScope
+        page.addView(scopeCard, fullLp)
+
+        page.addView(SettingsUi.sectionHeader(this, "平衡与混排"), fullLp)
+        val mixGroup = SettingsUi.quiGroupCard(this)
+        val (mixRow, mixSw) = SettingsUi.quiSwitchRow(
+            ctx = this,
+            title = getString(R.string.affix_mix_kinds_label),
+            subtitle = getString(R.string.affix_mix_kinds_hint),
+            initial = current.allowPrefixSuffixTogether,
+        ) { checked ->
+            if (isBindingUi) return@quiSwitchRow
+            current = current.copy(allowPrefixSuffixTogether = checked)
+            persistConfig(showToast = false)
+        }
+        allowPrefixSuffixSwitch = mixSw
+        mixGroup.addView(mixRow, fullLp)
+        page.addView(mixGroup, fullLp)
+
+        val repeatCard = SettingsUi.groupCard(this).apply {
+            addView(fieldTitle(getString(R.string.affix_repeat_penalty_label)))
+            affixRepeatPenaltyEdit = SettingsUi.styledInput(
+                this@SettingsActivity,
+                inputTypeFlags = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL,
+            )
+            addView(affixRepeatPenaltyEdit, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(6) })
+        }
+        page.addView(repeatCard, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(10) })
+        page.addView(SettingsUi.groupFooterNote(this, getString(R.string.affix_repeat_penalty_hint)), fullLp)
+
+        page.addView(SettingsUi.sectionHeader(this, getString(R.string.pangu_label)), fullLp)
+        val (panguCard, applyPangu) = SettingsUi.quiCheckGroupCard(
+            ctx = this,
+            items = listOf(
+                getString(R.string.pangu_mode_off) to null,
+                getString(R.string.pangu_mode_affix) to "仅在正文与口癖衔接处补空格",
+                getString(R.string.pangu_mode_whole) to "整条消息汉字与西文之间均自动补空格（保护 URL）",
+            ),
+            initialIndex = panguOrder.indexOf(current.panguMode).coerceAtLeast(0),
+        ) { idx ->
+            if (isBindingUi) return@quiCheckGroupCard
+            current = current.copy(panguMode = panguOrder[idx])
+            persistConfig(showToast = false)
+        }
+        selectPanguCheck = applyPangu
+        page.addView(panguCard, fullLp)
+
+        page.addView(SettingsUi.sectionHeader(this, "接缝与句尾符号"), fullLp)
+        val punctGroup = SettingsUi.quiGroupCard(this)
+
+        val (latinRow, latinSw) = SettingsUi.quiSwitchRow(
+            ctx = this,
+            title = getString(R.string.affix_space_latin_latin_label),
+            subtitle = getString(R.string.affix_space_latin_latin_hint),
+            initial = current.affixSpaceLatinLatin,
+        ) { checked ->
+            if (isBindingUi) return@quiSwitchRow
+            current = current.copy(affixSpaceLatinLatin = checked)
+            persistConfig(showToast = false)
+        }
+        affixSpaceLatinSwitch = latinSw
+        punctGroup.addView(latinRow, fullLp)
+        punctGroup.addView(SettingsUi.quiIndentedDivider(this))
+
+        val (tildeRow, tildeSw) = SettingsUi.quiSwitchRow(
+            ctx = this,
+            title = getString(R.string.affix_tail_tilde_label),
+            subtitle = getString(R.string.affix_tail_tilde_hint),
+            initial = current.affixTailTilde,
+        ) { checked ->
+            if (isBindingUi) return@quiSwitchRow
+            current = current.copy(affixTailTilde = checked)
+            persistConfig(showToast = false)
+        }
+        affixTailTildeSwitch = tildeSw
+        punctGroup.addView(tildeRow, fullLp)
+        punctGroup.addView(SettingsUi.quiIndentedDivider(this))
+
+        val (botRow, botSw) = SettingsUi.quiSwitchRow(
+            ctx = this,
+            title = getString(R.string.bot_chinese_period_label),
+            subtitle = getString(R.string.bot_chinese_period_hint),
+            initial = current.botChinesePeriod,
+        ) { checked ->
+            if (isBindingUi) return@quiSwitchRow
+            current = current.copy(botChinesePeriod = checked)
+            persistConfig(showToast = false)
+        }
+        botChinesePeriodSwitch = botSw
+        punctGroup.addView(botRow, fullLp)
+        punctGroup.addView(SettingsUi.quiIndentedDivider(this))
+
+        val (lineEndRow, lineEndSw) = SettingsUi.quiSwitchRow(
+            ctx = this,
+            title = getString(R.string.line_ends_sentence_label),
+            subtitle = getString(R.string.line_ends_sentence_hint),
+            initial = current.lineEndsSentence,
+        ) { checked ->
+            if (isBindingUi) return@quiSwitchRow
+            current = current.copy(lineEndsSentence = checked)
+            persistConfig(showToast = false)
+        }
+        lineEndsSentenceSwitch = lineEndSw
+        punctGroup.addView(lineEndRow, fullLp)
+
+        page.addView(punctGroup, fullLp)
+        return page
+    }
+
+    // =========================================================================
+    // SubPage 4: 正文词语替换
+    // =========================================================================
+
+    private fun buildReplacementsSubPage(): View {
+        val page = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val fullLp = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT)
+
+        page.addView(SettingsUi.sectionHeader(this, "替换规则列表（点击条目可编辑）"), fullLp)
+        replacementListCard = SettingsUi.quiGroupCard(this)
+        page.addView(replacementListCard, fullLp)
+
+        replacementEmptyNote = SettingsUi.groupFooterNote(this, getString(R.string.replace_empty))
+        page.addView(replacementEmptyNote, fullLp)
+        page.addView(SettingsUi.groupFooterNote(this, getString(R.string.replace_note)), fullLp)
+
+        page.addView(
+            SettingsUi.actionButton(this, getString(R.string.add_replacement), filled = true) {
+                showReplacementEditor(null)
+            },
+            LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(12) },
+        )
+        return page
+    }
+
+    // =========================================================================
+    // SubPage 5: 命中概率与句长门控
+    // =========================================================================
+
+    private fun buildProbabilitySubPage(): View {
+        val page = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val fullLp = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT)
+
+        page.addView(SettingsUi.sectionHeader(this, "总概率池"), fullLp)
+        val poolCard = SettingsUi.groupCard(this)
+        poolCard.addView(fieldTitle(getString(R.string.probability_pool_label)), fullLp)
+        probabilityEdit = SettingsUi.styledInput(this)
+        poolCard.addView(probabilityEdit, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(6) })
+        page.addView(poolCard, fullLp)
+        page.addView(SettingsUi.groupFooterNote(this, getString(R.string.probability_pool_hint)), fullLp)
+
+        page.addView(SettingsUi.sectionHeader(this, "句长衰减曲线"), fullLp)
+        val curveCard = SettingsUi.groupCard(this)
+        val lenRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+
+        val leftCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        leftCol.addView(fieldTitle(getString(R.string.length_prob_label)))
+        lengthGateEdit = SettingsUi.styledInput(this, inputTypeFlags = InputType.TYPE_CLASS_NUMBER)
+        leftCol.addView(lengthGateEdit, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(4) })
+
+        val rightCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        rightCol.addView(fieldTitle(getString(R.string.length_gradient_label)))
+        gradientEdit = SettingsUi.styledInput(
+            this,
+            inputTypeFlags = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL,
+        )
+        rightCol.addView(gradientEdit, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(4) })
+
+        lenRow.addView(leftCol, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { rightMargin = dp(6) })
+        lenRow.addView(rightCol, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { leftMargin = dp(6) })
+        curveCard.addView(lenRow, fullLp)
+
+        lengthCurve = LengthCurveView(this)
+        curveCard.addView(lengthCurve, LinearLayout.LayoutParams(MATCH_PARENT, dp(116)).apply { topMargin = dp(10) })
+        page.addView(curveCard, fullLp)
+        page.addView(SettingsUi.groupFooterNote(this, getString(R.string.length_prob_hint)), fullLp)
+
+        val updateCurveState = {
+            val maxLen = lengthGateEdit.text.toString().trim().toIntOrNull() ?: 0
+            val enabled = maxLen > 0
+            gradientEdit.isEnabled = enabled
+            gradientEdit.alpha = if (enabled) 1f else 0.45f
+            lengthCurve.isEnabled = enabled
+            lengthCurve.alpha = if (enabled) 1f else 0.45f
+            val grad = gradientEdit.text.toString().trim().toDoubleOrNull() ?: current.lengthGradient
+            lengthCurve.setParams(maxLen, grad)
+        }
+        val watcher = object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+            override fun afterTextChanged(s: Editable?) { updateCurveState() }
+        }
+        lengthGateEdit.addTextChangedListener(watcher)
+        gradientEdit.addTextChangedListener(watcher)
+
+        page.addView(SettingsUi.sectionHeader(this, "保底与特殊门控"), fullLp)
+        val stabCard = SettingsUi.groupCard(this)
+        val stabRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+
+        val stabCol1 = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        stabCol1.addView(fieldTitle(getString(R.string.stability_label)))
+        stabilityEdit = SettingsUi.styledInput(
+            this,
+            inputTypeFlags = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL,
+        )
+        stabCol1.addView(stabilityEdit, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(4) })
+
+        val stabCol2 = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        stabCol2.addView(fieldTitle(getString(R.string.stability_min_guaranteed_label)))
+        stabilityMinGuaranteedEdit = SettingsUi.styledInput(this, inputTypeFlags = InputType.TYPE_CLASS_NUMBER)
+        stabCol2.addView(stabilityMinGuaranteedEdit, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(4) })
+
+        stabRow.addView(stabCol1, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { rightMargin = dp(6) })
+        stabRow.addView(stabCol2, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { leftMargin = dp(6) })
+        stabCard.addView(stabRow, fullLp)
+        page.addView(stabCard, fullLp)
+        page.addView(SettingsUi.groupFooterNote(this, getString(R.string.stability_hint)), fullLp)
+
+        val extraSwitchCard = SettingsUi.quiGroupCard(this)
+        val (denseRow, denseSw) = SettingsUi.quiSwitchRow(
+            ctx = this,
+            title = getString(R.string.length_auto_adjust_pool_label),
+            subtitle = getString(R.string.length_auto_adjust_pool_hint),
+            initial = current.lengthAutoAdjustPool,
+        ) { checked ->
+            if (isBindingUi) return@quiSwitchRow
+            current = current.copy(lengthAutoAdjustPool = checked)
+            persistConfig(showToast = false)
+        }
+        lengthAutoAdjustSwitch = denseSw
+        extraSwitchCard.addView(denseRow, fullLp)
+        extraSwitchCard.addView(SettingsUi.quiIndentedDivider(this))
+
+        val (antiRow, antiSw) = SettingsUi.quiSwitchRow(
+            ctx = this,
+            title = getString(R.string.antithesis_label),
+            subtitle = getString(R.string.antithesis_hint),
+            initial = current.antithesisEnabled,
+        ) { checked ->
+            if (isBindingUi) return@quiSwitchRow
+            current = current.copy(antithesisEnabled = checked)
+            persistConfig(showToast = false)
+        }
+        antithesisSwitch = antiSw
+        extraSwitchCard.addView(antiRow, fullLp)
+        page.addView(extraSwitchCard, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(10) })
+
+        return page
+    }
+
+    // =========================================================================
+    // SubPage 6: 图片与表情外显
+    // =========================================================================
+
+    private fun buildImageCaptionSubPage(): View {
+        val page = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val fullLp = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT)
+
+        page.addView(SettingsUi.sectionHeader(this, "外显总开关"), fullLp)
+        val masterCard = SettingsUi.quiGroupCard(this)
+        val (imgMasterRow, imgMasterSw) = SettingsUi.quiSwitchRow(
+            ctx = this,
+            title = getString(R.string.image_desc_master_label),
+            subtitle = getString(R.string.image_desc_affix_hint),
+            initial = current.imageDescMode != ImageDescMode.OFF,
+        ) { checked ->
+            if (isBindingUi) return@quiSwitchRow
+            current = current.copy(imageDescMode = if (checked) ImageDescMode.MAIN else ImageDescMode.OFF)
+            refreshImageDescUi()
+            persistConfig(showToast = false)
+        }
+        imageDescMasterSwitch = imgMasterSw
+        masterCard.addView(imgMasterRow, fullLp)
+        page.addView(masterCard, fullLp)
+
+        imageDescDetailBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        imageDescDetailBox.addView(SettingsUi.sectionHeader(this, "各类型外显策略"), fullLp)
+        val kindGroup = SettingsUi.quiGroupCard(this)
+        CaptionKind.entries.forEachIndexed { idx, kind ->
+            if (idx > 0) kindGroup.addView(SettingsUi.quiIndentedDivider(this))
+            val (row, valTv) = SettingsUi.quiNavRow(
+                ctx = this,
+                title = getString(kindLabel(kind)),
+                rightValue = getString(captionModeLabel(current.captionKind(kind).mode)),
+            ) {
+                showCaptionModePicker(kind)
+            }
+            captionKindValueTvs[kind] = valTv
+            kindGroup.addView(row, fullLp)
+        }
+        imageDescDetailBox.addView(kindGroup, fullLp)
+
+        imageDescBaseRowWrap = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        imageDescDetailBox.addView(imageDescBaseRowWrap, fullLp)
+
+        imageDescDetailBox.addView(SettingsUi.sectionHeader(this, getString(R.string.caption_public_affix_label)), fullLp)
+        imageDescPublicCard = SettingsUi.quiGroupCard(this)
+        imageDescDetailBox.addView(imageDescPublicCard, fullLp)
+        imageDescDetailBox.addView(SettingsUi.groupFooterNote(this, getString(R.string.caption_public_affix_hint)), fullLp)
+        imageDescDetailBox.addView(
+            SettingsUi.actionButton(this, getString(R.string.add_affix), filled = false) {
+                editAffixDialog(null) { created ->
+                    current = current.copy(imageDescAffixes = current.imageDescAffixes + created)
+                    KuchiguseEngine.resetAffixStreaks()
+                    renderPublicAffixSection()
+                    persistConfig(showToast = false)
+                }
+            },
+            LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(8) },
+        )
+
+        page.addView(imageDescDetailBox, fullLp)
+        return page
+    }
+
+    // =========================================================================
+    // SubPage 7: 会话黑白名单
+    // =========================================================================
+
+    private fun buildSessionScopeSubPage(): View {
+        val page = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val fullLp = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT)
+
+        page.addView(SettingsUi.sectionHeader(this, getString(R.string.single_scope_label)), fullLp)
+        val (singleCard, applySingle) = SettingsUi.quiCheckGroupCard(
+            ctx = this,
+            items = listOf(
+                getString(R.string.list_mode_blacklist) to "名单内好友停用，其余单聊生效",
+                getString(R.string.list_mode_whitelist) to "仅名单内好友生效，其余单聊停用",
+            ),
+            initialIndex = if (current.singleListMode == ListMode.WHITELIST) 1 else 0,
+        ) { idx ->
+            if (isBindingUi) return@quiCheckGroupCard
+            current = current.copy(singleListMode = if (idx == 1) ListMode.WHITELIST else ListMode.BLACKLIST)
+            persistConfig(showToast = false)
+        }
+        selectSingleModeCheck = applySingle
+        page.addView(singleCard, fullLp)
+
+        page.addView(SettingsUi.sectionHeader(this, getString(R.string.group_scope_label)), fullLp)
+        val (groupCard, applyGroup) = SettingsUi.quiCheckGroupCard(
+            ctx = this,
+            items = listOf(
+                getString(R.string.list_mode_blacklist) to "名单内群聊停用，其余群聊生效",
+                getString(R.string.list_mode_whitelist) to "仅名单内群聊生效，其余群聊停用",
+            ),
+            initialIndex = if (current.groupListMode == ListMode.WHITELIST) 1 else 0,
+        ) { idx ->
+            if (isBindingUi) return@quiCheckGroupCard
+            current = current.copy(groupListMode = if (idx == 1) ListMode.WHITELIST else ListMode.BLACKLIST)
+            persistConfig(showToast = false)
+        }
+        selectGroupModeCheck = applyGroup
+        page.addView(groupCard, fullLp)
+
+        page.addView(SettingsUi.sectionHeader(this, "名单条目管理"), fullLp)
+        val entryCard = SettingsUi.quiGroupCard(this)
+        val (listsRow, countTv) = SettingsUi.quiNavRow(
+            ctx = this,
+            title = getString(R.string.session_lists_entry),
+            subtitle = "查看或清理单聊/群聊黑白名单中的会话",
+        ) {
+            openSessionListsPage()
+        }
+        sessionListsCountTv = countTv
+        entryCard.addView(listsRow, fullLp)
+        page.addView(entryCard, fullLp)
+        return page
+    }
+
+    // =========================================================================
+    // SubPage 8: 内容安全与屏蔽词
+    // =========================================================================
+
+    private fun buildFiltersSubPage(): View {
+        val page = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val fullLp = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT)
+
+        page.addView(SettingsUi.sectionHeader(this, getString(R.string.ignore_section)), fullLp)
+        val protGroup = SettingsUi.quiGroupCard(this)
+
+        val (urlRow, urlSw) = SettingsUi.quiSwitchRow(this, getString(R.string.ignore_url), initial = current.ignoreUrl) { checked ->
+            if (isBindingUi) return@quiSwitchRow
+            current = current.copy(ignoreUrl = checked)
+            persistConfig(showToast = false)
+        }
+        ignoreUrlSwitch = urlSw
+        protGroup.addView(urlRow, fullLp)
+        protGroup.addView(SettingsUi.quiIndentedDivider(this))
+
+        val (emojiRow, emojiSw) = SettingsUi.quiSwitchRow(this, getString(R.string.ignore_emoji), initial = current.ignoreEmoji) { checked ->
+            if (isBindingUi) return@quiSwitchRow
+            current = current.copy(ignoreEmoji = checked)
+            persistConfig(showToast = false)
+        }
+        ignoreEmojiSwitch = emojiSw
+        protGroup.addView(emojiRow, fullLp)
+        protGroup.addView(SettingsUi.quiIndentedDivider(this))
+
+        val (secretRow, secretSw) = SettingsUi.quiSwitchRow(this, getString(R.string.ignore_random), initial = current.ignoreRandomLike) { checked ->
+            if (isBindingUi) return@quiSwitchRow
+            current = current.copy(ignoreRandomLike = checked)
+            persistConfig(showToast = false)
+        }
+        ignoreRandomSwitch = secretSw
+        protGroup.addView(secretRow, fullLp)
+        page.addView(protGroup, fullLp)
+        page.addView(SettingsUi.groupFooterNote(this, getString(R.string.ignore_note)), fullLp)
+
+        page.addView(SettingsUi.sectionHeader(this, getString(R.string.block_section)), fullLp)
+        val blockCard = SettingsUi.groupCard(this)
+        blockKeywordsEdit = SettingsUi.styledInput(this, singleLine = false, hintText = "每行一个屏蔽关键词")
+        blockCard.addView(blockKeywordsEdit, fullLp)
+        page.addView(blockCard, fullLp)
+        page.addView(SettingsUi.groupFooterNote(this, getString(R.string.block_hint)), fullLp)
+        return page
+    }
+
+    // =========================================================================
+    // SubPage 9: 悬浮球尺寸与隐私
+    // =========================================================================
+
+    private fun buildFloatStyleSubPage(): View {
+        val page = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val fullLp = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT)
+
+        page.addView(SettingsUi.sectionHeader(this, "显示与隐私"), fullLp)
+        val swCard = SettingsUi.quiGroupCard(this)
+
+        val (fRow, fSw) = SettingsUi.quiSwitchRow(
+            ctx = this,
+            title = getString(R.string.float_enable),
+            subtitle = getString(R.string.float_enable_hint),
+            initial = current.floatEnabled,
+        ) { checked ->
+            if (isBindingUi) return@quiSwitchRow
+            updateFloatEnabled(checked)
+        }
+        subFloatSwitch = fSw
+        swCard.addView(fRow, fullLp)
+        swCard.addView(SettingsUi.quiIndentedDivider(this))
+
+        val (hideRow, hideSw) = SettingsUi.quiSwitchRow(
+            ctx = this,
+            title = getString(R.string.hide_session_number),
+            subtitle = getString(R.string.hide_session_number_hint),
+            initial = current.hideSessionNumber,
+        ) { checked ->
+            if (isBindingUi) return@quiSwitchRow
+            current = current.copy(hideSessionNumber = checked)
+            persistConfig(showToast = false)
+        }
+        hideSessionNumberSwitch = hideSw
+        swCard.addView(hideRow, fullLp)
+        page.addView(swCard, fullLp)
+
+        page.addView(SettingsUi.sectionHeader(this, "尺寸与不透明度"), fullLp)
+        val paramCard = SettingsUi.groupCard(this)
+        paramCard.addView(fieldTitle(getString(R.string.float_size_label)), fullLp)
+        floatSizeEdit = SettingsUi.styledInput(this, inputTypeFlags = InputType.TYPE_CLASS_NUMBER)
+        paramCard.addView(floatSizeEdit, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(4) })
+        paramCard.addView(SettingsUi.groupFooterNote(this, getString(R.string.float_style_size_hint)).apply {
+            setPadding(0, dp(4), 0, dp(8))
+        }, fullLp)
+
+        paramCard.addView(fieldTitle(getString(R.string.float_alpha_label)), fullLp)
+        floatAlphaEdit = SettingsUi.styledInput(
+            this,
+            inputTypeFlags = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL,
+        )
+        paramCard.addView(floatAlphaEdit, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(4) })
+        paramCard.addView(SettingsUi.groupFooterNote(this, getString(R.string.float_style_alpha_hint)).apply {
+            setPadding(0, dp(4), 0, 0)
+        }, fullLp)
+        page.addView(paramCard, fullLp)
+
+        return page
+    }
+
+    // =========================================================================
+    // SubPage 10: 实时效果检测台
+    // =========================================================================
+
+    private fun buildTesterSubPage(): View {
+        val page = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val fullLp = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT)
+
+        page.addView(SettingsUi.sectionHeader(this, getString(R.string.tester_section)), fullLp)
+        val testerCard = SettingsUi.groupCard(this)
+
+        testerInput = SettingsUi.styledInput(
+            ctx = this,
+            singleLine = false,
+            hintText = getString(R.string.tester_placeholder),
+        ).apply {
+            minLines = 4
+            setShowSoftInputOnFocus(true)
+        }
+        testerCard.addView(testerInput, fullLp)
+
+        testerRunBtn = SettingsUi.actionButton(this, getString(R.string.tester_run), filled = true) {
+            runTester()
+        }
+        testerCard.addView(
+            testerRunBtn,
+            LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(10) },
+        )
+        page.addView(testerCard, fullLp)
+        page.addView(SettingsUi.groupFooterNote(this, getString(R.string.tester_hint)), fullLp)
+
+        page.addView(SettingsUi.sectionHeader(this, "点选快捷测试短句"), fullLp)
+        val sampleGroup = SettingsUi.quiGroupCard(this)
+        QUICK_SAMPLES.forEachIndexed { idx, sample ->
+            if (idx > 0) sampleGroup.addView(SettingsUi.quiIndentedDivider(this))
+            val (sRow, _) = SettingsUi.quiNavRow(this, sample, showChevron = false) {
+                if (testerActive) cancelTester()
+                testerInput.setText(sample)
+                testerInput.setSelection(sample.length)
+                runTester()
+            }
+            sampleGroup.addView(sRow, fullLp)
+        }
+        page.addView(sampleGroup, fullLp)
+        return page
+    }
+
+    // =========================================================================
+    // Dialogs & Dynamic List Renderers
+    // =========================================================================
+
     private fun showAddTailParticleDialog() {
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(18), dp(10), dp(18), dp(4))
         }
-        val input = SettingsUi.styledInput(
-            ctx = this,
-            hintText = getString(R.string.tail_particle_add_hint),
-        )
+        val input = SettingsUi.styledInput(this, hintText = getString(R.string.tail_particle_add_hint))
         box.addView(input, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
         AlertDialog.Builder(this)
             .setTitle(R.string.tail_particle_add_title)
             .setView(box)
             .setPositiveButton(R.string.ok) { _, _ ->
-                val raw = input.text.toString()
-                val added = raw.split(' ', ',', '，', '、', '\n', '\t')
+                val added = input.text.toString()
+                    .split(' ', ',', '，', '、', '\n', '\t')
                     .map { it.trim() }
                     .filter { it.isNotEmpty() }
                 if (added.isEmpty()) return@setPositiveButton
@@ -783,10 +1194,12 @@ class SettingsActivity : Activity() {
 
         fun rebuild() {
             content.removeAllViews()
-            content.addView(captionText(getString(R.string.tail_protected_dialog_hint)), wm)
+            content.addView(SettingsUi.groupFooterNote(this, getString(R.string.tail_protected_dialog_hint)).apply {
+                setPadding(0, 0, 0, dp(6))
+            }, wm)
 
             val chipCloud = FlowLayout(this, hGapPx = dp(6), vGapPx = dp(6)).apply {
-                setPadding(0, dp(10), 0, dp(8))
+                setPadding(0, dp(6), 0, dp(8))
             }
             for (word in current.tailProtectedWords) {
                 chipCloud.addView(SettingsUi.chipView(this, "$word  ×") {
@@ -798,10 +1211,7 @@ class SettingsActivity : Activity() {
             }
             content.addView(chipCloud, wm)
 
-            val input = SettingsUi.styledInput(
-                ctx = this,
-                hintText = getString(R.string.tail_protected_input_hint),
-            ).apply {
+            val input = SettingsUi.styledInput(this, hintText = getString(R.string.tail_protected_input_hint)).apply {
                 setText(pendingText)
                 setSelection(pendingText.length)
                 addTextChangedListener(object : TextWatcher {
@@ -854,459 +1264,18 @@ class SettingsActivity : Activity() {
             .show()
     }
 
-    // =========================================================================
-    // Tab 2: 概率曲线、词语替换与图片表情外显
-    // =========================================================================
-
-    private fun buildProbAndReplaceTab(): LinearLayout {
-        val page = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        val fullLp = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT)
-
-        // 1) 命中概率与句长曲线卡片
-        page.addView(SettingsUi.sectionHeader(this, "命中概率与长度门控"), fullLp)
-        val probCard = SettingsUi.groupCard(this)
-
-        probCard.addView(fieldTitle(getString(R.string.probability_pool_label)), fullLp)
-        probabilityEdit = SettingsUi.styledInput(this)
-        probCard.addView(
-            probabilityEdit,
-            LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(4) },
-        )
-        probCard.addView(captionText(getString(R.string.probability_pool_hint)), fullLp)
-
-        probCard.addView(SettingsUi.cardDivider(this))
-
-        // 两列紧凑并排：句长门槛 + 衰减梯度
-        val lenRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        val leftCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        leftCol.addView(fieldTitle(getString(R.string.length_prob_label)))
-        lengthGateEdit = SettingsUi.styledInput(this, inputTypeFlags = InputType.TYPE_CLASS_NUMBER)
-        leftCol.addView(lengthGateEdit, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(4) })
-
-        val rightCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        rightCol.addView(fieldTitle(getString(R.string.length_gradient_label)))
-        gradientEdit = SettingsUi.styledInput(
-            this,
-            inputTypeFlags = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL,
-        )
-        rightCol.addView(gradientEdit, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(4) })
-
-        lenRow.addView(leftCol, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { rightMargin = dp(6) })
-        lenRow.addView(rightCol, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { leftMargin = dp(6) })
-        probCard.addView(lenRow, fullLp)
-        probCard.addView(captionText(getString(R.string.length_prob_hint)), fullLp)
-
-        lengthCurve = LengthCurveView(this)
-        probCard.addView(
-            lengthCurve,
-            LinearLayout.LayoutParams(MATCH_PARENT, dp(116)).apply { topMargin = dp(8) },
-        )
-
-        val updateCurveState = {
-            val maxLen = lengthGateEdit.text.toString().trim().toIntOrNull() ?: 0
-            val enabled = maxLen > 0
-            gradientEdit.isEnabled = enabled
-            gradientEdit.alpha = if (enabled) 1f else 0.45f
-            lengthCurve.isEnabled = enabled
-            lengthCurve.alpha = if (enabled) 1f else 0.45f
-            val grad = gradientEdit.text.toString().trim().toDoubleOrNull() ?: current.lengthGradient
-            lengthCurve.setParams(maxLen, grad)
-        }
-        val curveWatcher = object : TextWatcher {
-            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
-            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
-            override fun afterTextChanged(s: Editable?) { updateCurveState() }
-        }
-        lengthGateEdit.addTextChangedListener(curveWatcher)
-        gradientEdit.addTextChangedListener(curveWatcher)
-
-        probCard.addView(SettingsUi.cardDivider(this))
-        val (denseRow, denseSw) = SettingsUi.switchItemRow(
-            ctx = this,
-            title = getString(R.string.length_auto_adjust_pool_label),
-            subtitle = getString(R.string.length_auto_adjust_pool_hint),
-            initial = current.lengthAutoAdjustPool,
-        ) { checked ->
-            if (isBindingUi) return@switchItemRow
-            current = current.copy(lengthAutoAdjustPool = checked)
-            persistConfig(showToast = false)
-        }
-        lengthAutoAdjustSwitch = denseSw
-        probCard.addView(denseRow, fullLp)
-
-        probCard.addView(SettingsUi.cardDivider(this))
-
-        val stabRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        val stabCol1 = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        stabCol1.addView(fieldTitle(getString(R.string.stability_label)))
-        stabilityEdit = SettingsUi.styledInput(
-            this,
-            inputTypeFlags = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL,
-        )
-        stabCol1.addView(stabilityEdit, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(4) })
-
-        val stabCol2 = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        stabCol2.addView(fieldTitle(getString(R.string.stability_min_guaranteed_label)))
-        stabilityMinGuaranteedEdit = SettingsUi.styledInput(this, inputTypeFlags = InputType.TYPE_CLASS_NUMBER)
-        stabCol2.addView(
-            stabilityMinGuaranteedEdit,
-            LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(4) },
-        )
-
-        stabRow.addView(stabCol1, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { rightMargin = dp(6) })
-        stabRow.addView(stabCol2, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { leftMargin = dp(6) })
-        probCard.addView(stabRow, fullLp)
-        probCard.addView(captionText(getString(R.string.stability_hint)), fullLp)
-
-        probCard.addView(SettingsUi.cardDivider(this))
-        val (antiRow, antiSw) = SettingsUi.switchItemRow(
-            ctx = this,
-            title = getString(R.string.antithesis_label),
-            subtitle = getString(R.string.antithesis_hint),
-            initial = current.antithesisEnabled,
-        ) { checked ->
-            if (isBindingUi) return@switchItemRow
-            current = current.copy(antithesisEnabled = checked)
-            persistConfig(showToast = false)
-        }
-        antithesisSwitch = antiSw
-        probCard.addView(antiRow, fullLp)
-        page.addView(probCard, fullLp)
-
-        // 2) 正文词语替换卡片
-        page.addView(SettingsUi.sectionHeader(this, getString(R.string.replace_section)), fullLp)
-        val replaceCard = SettingsUi.groupCard(this)
-        replaceCard.addView(captionText(getString(R.string.replace_note)), fullLp)
-        replacementListContainer = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        replaceCard.addView(
-            replacementListContainer,
-            LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(6) },
-        )
-        replaceCard.addView(
-            SettingsUi.actionButton(this, getString(R.string.add_replacement), filled = false) {
-                showReplacementEditor(null)
-            },
-            LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(10) },
-        )
-        page.addView(replaceCard, fullLp)
-
-        // 3) 图片与表情外显卡片
-        page.addView(SettingsUi.sectionHeader(this, getString(R.string.image_desc_section)), fullLp)
-        val captionCard = SettingsUi.groupCard(this)
-        val (imgMasterRow, imgMasterSw) = SettingsUi.switchItemRow(
-            ctx = this,
-            title = getString(R.string.image_desc_master_label),
-            subtitle = getString(R.string.image_desc_affix_hint),
-            initial = current.imageDescMode != ImageDescMode.OFF,
-        ) { checked ->
-            if (isBindingUi) return@switchItemRow
-            current = current.copy(imageDescMode = if (checked) ImageDescMode.MAIN else ImageDescMode.OFF)
-            refreshImageDescUi()
-            persistConfig(showToast = false)
-        }
-        imageDescMasterSwitch = imgMasterSw
-        captionCard.addView(imgMasterRow, fullLp)
-
-        imageDescDetailBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        for (kind in CaptionKind.entries) {
-            imageDescDetailBox.addView(SettingsUi.cardDivider(this))
-            imageDescDetailBox.addView(buildCaptionKindRow(kind), fullLp)
-        }
-        imageDescDetailBox.addView(SettingsUi.cardDivider(this))
-        imageDescPublicContainer = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        imageDescDetailBox.addView(imageDescPublicContainer, fullLp)
-
-        imageDescBaseRowBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        imageDescDetailBox.addView(imageDescBaseRowBox, fullLp)
-
-        captionCard.addView(imageDescDetailBox, fullLp)
-        page.addView(captionCard, fullLp)
-
-        return page
-    }
-
-    private fun buildCaptionKindRow(kind: CaptionKind): View {
-        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        val (row, valTv) = SettingsUi.navRow(
-            ctx = this,
-            title = getString(kindLabel(kind)),
-            rightValue = getString(captionModeLabel(current.captionKind(kind).mode)),
-            onClick = { showCaptionModePicker(kind) },
-        )
-        captionKindValueTvs[kind] = valTv
-        box.addView(row, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
-
-        val noteTv = captionText("").apply { setPadding(dp(4), 0, dp(4), 0) }
-        captionKindNoteTvs[kind] = noteTv
-        box.addView(noteTv, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
-        return box
-    }
-
-    private fun showCaptionModePicker(kind: CaptionKind) {
-        val modes = CaptionMode.entries
-        val labels = modes.map { getString(captionModeLabel(it)) }.toTypedArray()
-        val checkedIdx = modes.indexOf(current.captionKind(kind).mode).coerceAtLeast(0)
-        AlertDialog.Builder(this)
-            .setTitle(kindLabel(kind))
-            .setSingleChoiceItems(labels, checkedIdx) { dialog, which ->
-                val picked = modes.getOrNull(which) ?: return@setSingleChoiceItems
-                updateCaptionKind(kind) { it.copy(mode = picked) }
-                refreshImageDescUi()
-                persistConfig(showToast = false)
-                dialog.dismiss()
-            }
-            .setNegativeButton(R.string.cancel, null)
-            .show()
-    }
-
-    private fun refreshImageDescUi() {
-        if (!::imageDescDetailBox.isInitialized) return
-        val enabled = current.imageDescMode != ImageDescMode.OFF
-        imageDescDetailBox.visibility = if (enabled) View.VISIBLE else View.GONE
-        if (!enabled) return
-
-        for (kind in CaptionKind.entries) {
-            val mode = current.captionKind(kind).mode
-            captionKindValueTvs[kind]?.text = getString(captionModeLabel(mode))
-            captionKindNoteTvs[kind]?.setText(
-                when (mode) {
-                    CaptionMode.OFF -> R.string.caption_kind_mode_off_note
-                    CaptionMode.MAIN_AFFIX -> R.string.caption_kind_mode_main_note
-                    CaptionMode.AFFIX -> R.string.caption_kind_affix_note
-                    CaptionMode.RANDOM_WHOLE_MSG -> R.string.caption_kind_base_note
-                },
-            )
-        }
-        renderPublicAffixSection()
-        renderCaptionBaseEntry()
-    }
-
-    // =========================================================================
-    // Tab 3: 会话黑白名单、安全过滤、悬浮球外观与系统配置
-    // =========================================================================
-
-    private fun buildScopeAndSystemTab(): LinearLayout {
-        val page = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        val fullLp = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT)
-
-        // 1) 会话黑白名单卡片
-        page.addView(SettingsUi.sectionHeader(this, getString(R.string.session_scope_section)), fullLp)
-        val scopeCard = SettingsUi.groupCard(this)
-        scopeCard.addView(captionText(getString(R.string.session_scope_hint)), fullLp)
-
-        scopeCard.addView(fieldTitle(getString(R.string.single_scope_label)), fullLp)
-        val (singleBar, applySingleSel) = SettingsUi.segmentedBar(
-            ctx = this,
-            labels = listOf(getString(R.string.list_mode_blacklist), getString(R.string.list_mode_whitelist)),
-            initialIndex = if (current.singleListMode == ListMode.WHITELIST) 1 else 0,
-        ) { idx ->
-            if (isBindingUi) return@segmentedBar
-            current = current.copy(singleListMode = if (idx == 1) ListMode.WHITELIST else ListMode.BLACKLIST)
-            persistConfig(showToast = false)
-        }
-        selectSingleModeBar = applySingleSel
-        scopeCard.addView(singleBar, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(6) })
-
-        scopeCard.addView(
-            fieldTitle(getString(R.string.group_scope_label)),
-            LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(10) },
-        )
-        val (groupBar, applyGroupSel) = SettingsUi.segmentedBar(
-            ctx = this,
-            labels = listOf(getString(R.string.list_mode_blacklist), getString(R.string.list_mode_whitelist)),
-            initialIndex = if (current.groupListMode == ListMode.WHITELIST) 1 else 0,
-        ) { idx ->
-            if (isBindingUi) return@segmentedBar
-            current = current.copy(groupListMode = if (idx == 1) ListMode.WHITELIST else ListMode.BLACKLIST)
-            persistConfig(showToast = false)
-        }
-        selectGroupModeBar = applyGroupSel
-        scopeCard.addView(groupBar, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(6) })
-
-        scopeCard.addView(SettingsUi.cardDivider(this))
-        val (listsNavRow, listsCountTv) = SettingsUi.navRow(
-            ctx = this,
-            title = getString(R.string.session_lists_entry),
-            subtitle = "查看或移除单聊/群聊黑白名单中的会话",
-            onClick = { openSessionListsPage() },
-        )
-        sessionListsCountTv = listsCountTv
-        scopeCard.addView(listsNavRow, fullLp)
-        page.addView(scopeCard, fullLp)
-
-        // 2) 安全过滤与全局屏蔽关键词卡片
-        page.addView(SettingsUi.sectionHeader(this, getString(R.string.ignore_section)), fullLp)
-        val filterCard = SettingsUi.groupCard(this)
-        filterCard.addView(captionText(getString(R.string.ignore_note)), fullLp)
-
-        val (urlRow, urlSw) = SettingsUi.switchItemRow(
-            ctx = this,
-            title = getString(R.string.ignore_url),
-            initial = current.ignoreUrl,
-        ) { checked ->
-            if (isBindingUi) return@switchItemRow
-            current = current.copy(ignoreUrl = checked)
-            persistConfig(showToast = false)
-        }
-        ignoreUrlSwitch = urlSw
-        filterCard.addView(urlRow, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(4) })
-
-        filterCard.addView(SettingsUi.cardDivider(this))
-        val (emojiRow, emojiSw) = SettingsUi.switchItemRow(
-            ctx = this,
-            title = getString(R.string.ignore_emoji),
-            initial = current.ignoreEmoji,
-        ) { checked ->
-            if (isBindingUi) return@switchItemRow
-            current = current.copy(ignoreEmoji = checked)
-            persistConfig(showToast = false)
-        }
-        ignoreEmojiSwitch = emojiSw
-        filterCard.addView(emojiRow, fullLp)
-
-        filterCard.addView(SettingsUi.cardDivider(this))
-        val (secretRow, secretSw) = SettingsUi.switchItemRow(
-            ctx = this,
-            title = getString(R.string.ignore_random),
-            initial = current.ignoreRandomLike,
-        ) { checked ->
-            if (isBindingUi) return@switchItemRow
-            current = current.copy(ignoreRandomLike = checked)
-            persistConfig(showToast = false)
-        }
-        ignoreRandomSwitch = secretSw
-        filterCard.addView(secretRow, fullLp)
-
-        filterCard.addView(SettingsUi.cardDivider(this))
-        filterCard.addView(fieldTitle(getString(R.string.block_section)), fullLp)
-        filterCard.addView(captionText(getString(R.string.block_hint)), fullLp)
-        blockKeywordsEdit = SettingsUi.styledInput(
-            ctx = this,
-            singleLine = false,
-            hintText = "每行一个屏蔽词",
-        )
-        filterCard.addView(
-            blockKeywordsEdit,
-            LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(6) },
-        )
-        page.addView(filterCard, fullLp)
-
-        // 3) 悬浮球外观与隐私卡片
-        page.addView(SettingsUi.sectionHeader(this, getString(R.string.float_style_label)), fullLp)
-        val floatCard = SettingsUi.groupCard(this)
-        val (sysFloatRow, sysFloatSw) = SettingsUi.switchItemRow(
-            ctx = this,
-            title = getString(R.string.float_enable),
-            subtitle = getString(R.string.float_enable_hint),
-            initial = current.floatEnabled,
-        ) { checked ->
-            if (isBindingUi) return@switchItemRow
-            updateFloatEnabled(checked)
-        }
-        systemFloatSwitch = sysFloatSw
-        floatCard.addView(sysFloatRow, fullLp)
-
-        floatCard.addView(SettingsUi.cardDivider(this))
-        val styleRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        val sizeCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        sizeCol.addView(fieldTitle(getString(R.string.float_size_label)))
-        floatSizeEdit = SettingsUi.styledInput(this, inputTypeFlags = InputType.TYPE_CLASS_NUMBER)
-        sizeCol.addView(floatSizeEdit, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(4) })
-        sizeCol.addView(captionText(getString(R.string.float_style_size_hint)))
-
-        val alphaCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        alphaCol.addView(fieldTitle(getString(R.string.float_alpha_label)))
-        floatAlphaEdit = SettingsUi.styledInput(
-            this,
-            inputTypeFlags = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL,
-        )
-        alphaCol.addView(floatAlphaEdit, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(4) })
-        alphaCol.addView(captionText(getString(R.string.float_style_alpha_hint)))
-
-        styleRow.addView(sizeCol, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { rightMargin = dp(6) })
-        styleRow.addView(alphaCol, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { leftMargin = dp(6) })
-        floatCard.addView(styleRow, fullLp)
-
-        floatCard.addView(SettingsUi.cardDivider(this))
-        val (hideNumRow, hideNumSw) = SettingsUi.switchItemRow(
-            ctx = this,
-            title = getString(R.string.hide_session_number),
-            subtitle = getString(R.string.hide_session_number_hint),
-            initial = current.hideSessionNumber,
-        ) { checked ->
-            if (isBindingUi) return@switchItemRow
-            current = current.copy(hideSessionNumber = checked)
-            persistConfig(showToast = false)
-        }
-        hideSessionNumberSwitch = hideNumSw
-        floatCard.addView(hideNumRow, fullLp)
-        page.addView(floatCard, fullLp)
-
-        // 4) 配置同步、恢复默认与关于卡片
-        page.addView(SettingsUi.sectionHeader(this, getString(R.string.advanced_section)), fullLp)
-        val sysCard = SettingsUi.groupCard(this)
-
-        val (reloadRow, _) = SettingsUi.navRow(
-            ctx = this,
-            title = getString(R.string.reload_config_label),
-            subtitle = "重新从磁盘读取 config.json 并刷新 QQ 内存缓存",
-            onClick = { reloadFromDisk() },
-        )
-        sysCard.addView(reloadRow, fullLp)
-        sysCard.addView(SettingsUi.cardDivider(this))
-
-        val (aboutRow, _) = SettingsUi.navRow(
-            ctx = this,
-            title = getString(R.string.about_label),
-            rightValue = "v" + BuildConfig.VERSION_NAME.ifEmpty { "1.0" },
-            onClick = { showAboutDialog() },
-        )
-        sysCard.addView(aboutRow, fullLp)
-        sysCard.addView(SettingsUi.cardDivider(this))
-
-        val (resetRow, _) = SettingsUi.navRow(
-            ctx = this,
-            title = getString(R.string.reset_config_label),
-            subtitle = "清空本地配置文件并将所有参数还原为初始默认值",
-            danger = true,
-            onClick = { confirmResetConfig() },
-        )
-        sysCard.addView(resetRow, fullLp)
-
-        page.addView(sysCard, fullLp)
-        return page
-    }
-
-    private fun openSessionListsPage() {
-        try {
-            startActivity(Intent().setClassName(ConfigBridge.HOST_PACKAGE, ConfigBridge.LISTS_ACTIVITY))
-        } catch (t: Throwable) {
-            Log.w(LOGTAG, "open lists page failed", t)
-            Toast.makeText(this, R.string.open_lists_failed_toast, Toast.LENGTH_SHORT).show()
-        }
-    }
-
-    private fun refreshSessionListCount() {
-        val total = current.singleWhitelist.size + current.singleBlacklist.size +
-            current.groupWhitelist.size + current.groupBlacklist.size
-        sessionListsCountTv.text = if (total > 0) "共 $total 个" else "空"
-    }
-
-    // =========================================================================
-    // Affix, Replacement & Image Caption List Renderers & Dialogs
-    // =========================================================================
-
     private fun refreshAffixes() {
-        affixListContainer.removeAllViews()
-        if (current.affixes.isEmpty()) {
-            affixSummaryTv.text = getString(R.string.affix_note) + "\n" + getString(R.string.affix_empty)
-            return
-        }
-        affixSummaryTv.text = getString(R.string.affix_note)
+        affixListCard.removeAllViews()
+        val empty = current.affixes.isEmpty()
+        affixListCard.visibility = if (empty) View.GONE else View.VISIBLE
+        affixEmptyNote.visibility = if (empty) View.VISIBLE else View.GONE
+        if (empty) return
+
         val total = sumWeights(current.affixes)
         current.affixes.forEachIndexed { idx, item ->
+            if (idx > 0) affixListCard.addView(SettingsUi.quiIndentedDivider(this, leftIndentDp = 48))
             renderAffixRowInto(
-                into = affixListContainer,
+                into = affixListCard,
                 item = item,
                 totalWeight = total,
                 onClick = { showAffixEditor(idx) },
@@ -1314,7 +1283,6 @@ class SettingsActivity : Activity() {
                     current = current.copy(affixes = current.affixes.filterIndexed { k, _ -> k != idx })
                     KuchiguseEngine.resetAffixStreaks()
                     refreshAffixes()
-                    refreshHeroSummary()
                     persistConfig(showToast = false)
                 },
             )
@@ -1339,43 +1307,33 @@ class SettingsActivity : Activity() {
             gravity = Gravity.CENTER
             background = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
-                cornerRadius = dp(7).toFloat()
-                setColor(if (item.kind == AffixKind.PREFIX) 0xFF4F5AF5.toInt() else 0xFF18A058.toInt())
+                cornerRadius = dp(6).toFloat()
+                setColor(if (item.kind == AffixKind.PREFIX) col(R.color.accent) else col(R.color.ok))
             }
         }
-        row.addView(badge, LinearLayout.LayoutParams(dp(24), dp(24)).apply { rightMargin = dp(10) })
+        row.addView(badge, LinearLayout.LayoutParams(dp(22), dp(22)).apply { rightMargin = dp(10) })
 
         row.addView(TextView(this).apply {
             text = item.text
-            textSize = 15f
-            typeface = Typeface.DEFAULT_BOLD
+            textSize = 16f
             setTextColor(col(R.color.text_primary))
         }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
 
         row.addView(TextView(this).apply {
-            text = getString(R.string.weight_of, item.weight)
-            textSize = 12f
+            text = "${getString(R.string.weight_of, item.weight)} · ${getString(R.string.affix_share, sharePercent(item.weight, totalWeight))}"
+            textSize = 13f
             setTextColor(col(R.color.text_secondary))
+            setPadding(dp(6), 0, dp(10), 0)
         })
+
         row.addView(TextView(this).apply {
-            text = getString(R.string.affix_share, sharePercent(item.weight, totalWeight))
-            textSize = 12f
-            typeface = Typeface.DEFAULT_BOLD
-            setTextColor(col(R.color.accent))
-            setPadding(dp(6), 0, dp(8), 0)
-        })
-
-        // 修复上游旧版点击删除却调了 onClick 打开编辑器的 Bug
-        val delBtn = TextView(this).apply {
             text = getString(R.string.delete)
-            textSize = 12.5f
+            textSize = 13.5f
             setTextColor(col(R.color.danger))
-            setPadding(dp(8), dp(4), dp(4), dp(4))
+            setPadding(dp(6), dp(4), dp(4), dp(4))
             setOnClickListener { onDelete() }
-        }
-        row.addView(delBtn)
-
-        into.addView(row, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(6) })
+        })
+        into.addView(row, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
     }
 
     private fun showAffixEditor(target: Int?) {
@@ -1387,7 +1345,6 @@ class SettingsActivity : Activity() {
             current = current.copy(affixes = edited)
             KuchiguseEngine.resetAffixStreaks()
             refreshAffixes()
-            refreshHeroSummary()
             persistConfig(showToast = false)
         }
     }
@@ -1426,7 +1383,7 @@ class SettingsActivity : Activity() {
                 val kind = if (prefixRb.isChecked) AffixKind.PREFIX else AffixKind.SUFFIX
                 val text = textEdit.text.toString().trim()
                 if (text.isEmpty()) {
-                    Toast.makeText(this, "口癖文本不能为空", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(this, "口癖内容不能为空", Toast.LENGTH_SHORT).show()
                     return@setPositiveButton
                 }
                 val weight = weightEdit.text.toString().toIntOrNull()?.coerceAtLeast(1) ?: 100
@@ -1437,22 +1394,24 @@ class SettingsActivity : Activity() {
     }
 
     private fun refreshReplacements() {
-        replacementListContainer.removeAllViews()
-        if (current.replacements.isEmpty()) {
-            replacementListContainer.addView(captionText(getString(R.string.replace_empty)))
-            return
-        }
+        replacementListCard.removeAllViews()
+        val empty = current.replacements.isEmpty()
+        replacementListCard.visibility = if (empty) View.GONE else View.VISIBLE
+        replacementEmptyNote.visibility = if (empty) View.VISIBLE else View.GONE
+        if (empty) return
+
         current.replacements.forEachIndexed { idx, r ->
+            if (idx > 0) replacementListCard.addView(SettingsUi.quiIndentedDivider(this))
             val row = SettingsUi.subItemCard(this)
             row.setOnClickListener { showReplacementEditor(idx) }
             row.addView(TextView(this).apply {
                 text = getString(R.string.from_to, r.from, r.to)
-                textSize = 14.5f
+                textSize = 16f
                 setTextColor(col(R.color.text_primary))
             }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
             row.addView(TextView(this).apply {
                 text = getString(R.string.delete)
-                textSize = 12.5f
+                textSize = 13.5f
                 setTextColor(col(R.color.danger))
                 setPadding(dp(8), dp(4), dp(4), dp(4))
                 setOnClickListener {
@@ -1461,10 +1420,7 @@ class SettingsActivity : Activity() {
                     persistConfig(showToast = false)
                 }
             })
-            replacementListContainer.addView(
-                row,
-                LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(6) },
-            )
+            replacementListCard.addView(row, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
         }
     }
 
@@ -1501,71 +1457,92 @@ class SettingsActivity : Activity() {
             .show()
     }
 
+    private fun showCaptionModePicker(kind: CaptionKind) {
+        val modes = CaptionMode.entries
+        val labels = modes.map { getString(captionModeLabel(it)) }.toTypedArray()
+        val checkedIdx = modes.indexOf(current.captionKind(kind).mode).coerceAtLeast(0)
+        AlertDialog.Builder(this)
+            .setTitle(kindLabel(kind))
+            .setSingleChoiceItems(labels, checkedIdx) { dialog, which ->
+                val picked = modes.getOrNull(which) ?: return@setSingleChoiceItems
+                updateCaptionKind(kind) { it.copy(mode = picked) }
+                refreshImageDescUi()
+                persistConfig(showToast = false)
+                dialog.dismiss()
+            }
+            .setNegativeButton(R.string.cancel, null)
+            .show()
+    }
+
+    private fun refreshImageDescUi() {
+        if (!::imageDescDetailBox.isInitialized) return
+        val enabled = current.imageDescMode != ImageDescMode.OFF
+        imageDescDetailBox.visibility = if (enabled) View.VISIBLE else View.GONE
+        if (!enabled) return
+
+        for (kind in CaptionKind.entries) {
+            captionKindValueTvs[kind]?.text = getString(captionModeLabel(current.captionKind(kind).mode))
+        }
+        renderPublicAffixSection()
+        renderCaptionBaseEntry()
+    }
+
     private fun renderPublicAffixSection() {
-        imageDescPublicContainer.removeAllViews()
-        val wm = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT)
-        imageDescPublicContainer.addView(fieldTitle(getString(R.string.caption_public_affix_label)), wm)
-        imageDescPublicContainer.addView(captionText(getString(R.string.caption_public_affix_hint)), wm)
+        imageDescPublicCard.removeAllViews()
         if (current.imageDescAffixes.isEmpty()) {
-            imageDescPublicContainer.addView(captionText(getString(R.string.caption_public_affix_empty)), wm)
-        } else {
-            val total = sumWeights(current.imageDescAffixes)
-            current.imageDescAffixes.forEachIndexed { idx, item ->
-                renderAffixRowInto(
-                    into = imageDescPublicContainer,
-                    item = item,
-                    totalWeight = total,
-                    onClick = {
-                        editAffixDialog(item) { updated ->
-                            val next = current.imageDescAffixes.toMutableList()
-                            next[idx] = updated
-                            current = current.copy(imageDescAffixes = next)
-                            KuchiguseEngine.resetAffixStreaks()
-                            renderPublicAffixSection()
-                            persistConfig(showToast = false)
-                        }
-                    },
-                    onDelete = {
-                        current = current.copy(
-                            imageDescAffixes = current.imageDescAffixes.filterIndexed { k, _ -> k != idx },
-                        )
+            imageDescPublicCard.visibility = View.GONE
+            return
+        }
+        imageDescPublicCard.visibility = View.VISIBLE
+        val total = sumWeights(current.imageDescAffixes)
+        current.imageDescAffixes.forEachIndexed { idx, item ->
+            if (idx > 0) imageDescPublicCard.addView(SettingsUi.quiIndentedDivider(this, leftIndentDp = 48))
+            renderAffixRowInto(
+                into = imageDescPublicCard,
+                item = item,
+                totalWeight = total,
+                onClick = {
+                    editAffixDialog(item) { updated ->
+                        val next = current.imageDescAffixes.toMutableList()
+                        next[idx] = updated
+                        current = current.copy(imageDescAffixes = next)
                         KuchiguseEngine.resetAffixStreaks()
                         renderPublicAffixSection()
                         persistConfig(showToast = false)
-                    },
-                )
-            }
-        }
-        imageDescPublicContainer.addView(
-            SettingsUi.actionButton(this, getString(R.string.add_affix), filled = false) {
-                editAffixDialog(null) { created ->
-                    current = current.copy(imageDescAffixes = current.imageDescAffixes + created)
+                    }
+                },
+                onDelete = {
+                    current = current.copy(
+                        imageDescAffixes = current.imageDescAffixes.filterIndexed { k, _ -> k != idx },
+                    )
                     KuchiguseEngine.resetAffixStreaks()
                     renderPublicAffixSection()
                     persistConfig(showToast = false)
-                }
-            },
-            LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(8) },
-        )
+                },
+            )
+        }
     }
 
     private fun renderCaptionBaseEntry() {
-        imageDescBaseRowBox.removeAllViews()
+        imageDescBaseRowWrap.removeAllViews()
         val inUse = CaptionKind.entries.filter { current.captionKind(it).mode == CaptionMode.RANDOM_WHOLE_MSG }
         if (inUse.isEmpty()) {
-            imageDescBaseRowBox.visibility = View.GONE
+            imageDescBaseRowWrap.visibility = View.GONE
             return
         }
-        imageDescBaseRowBox.visibility = View.VISIBLE
-        imageDescBaseRowBox.addView(SettingsUi.cardDivider(this))
-        val (row, _) = SettingsUi.navRow(
+        imageDescBaseRowWrap.visibility = View.VISIBLE
+        val fullLp = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT)
+        imageDescBaseRowWrap.addView(SettingsUi.sectionHeader(this, "随机底句配置"), fullLp)
+        val card = SettingsUi.quiGroupCard(this)
+        val (row, _) = SettingsUi.quiNavRow(
             ctx = this,
             title = getString(R.string.caption_base_section_label),
-            subtitle = "当前有 ${inUse.size} 类外显启用了随机底句",
-            rightValue = getString(R.string.show_list),
-            onClick = { showCaptionBaseDialog() },
-        )
-        imageDescBaseRowBox.addView(row, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+            rightValue = "${inUse.size} 类启用",
+        ) {
+            showCaptionBaseDialog()
+        }
+        card.addView(row, fullLp)
+        imageDescBaseRowWrap.addView(card, fullLp)
     }
 
     private fun showCaptionBaseDialog() {
@@ -1584,21 +1561,21 @@ class SettingsActivity : Activity() {
                 val cfg = current.captionKind(kind)
                 content.addView(fieldTitle(getString(kindLabel(kind))), wm)
                 if (cfg.bases.isEmpty()) {
-                    content.addView(captionText(getString(R.string.caption_base_fallback)), wm)
+                    content.addView(SettingsUi.groupFooterNote(this, getString(R.string.caption_base_fallback)).apply {
+                        setPadding(0, dp(4), 0, dp(4))
+                    }, wm)
                 } else {
                     cfg.bases.forEachIndexed { idx, text ->
                         val row = SettingsUi.subItemCard(this)
-                        row.setOnClickListener {
-                            showCaptionBaseItemEditor(kind, idx) { fill() }
-                        }
+                        row.setOnClickListener { showCaptionBaseItemEditor(kind, idx) { fill() } }
                         row.addView(TextView(this).apply {
                             this.text = text
-                            textSize = 14.5f
+                            textSize = 15f
                             setTextColor(col(R.color.text_primary))
                         }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
                         row.addView(TextView(this).apply {
                             this.text = getString(R.string.delete)
-                            textSize = 12.5f
+                            textSize = 13f
                             setTextColor(col(R.color.danger))
                             setPadding(dp(8), dp(4), dp(4), dp(4))
                             setOnClickListener {
@@ -1607,7 +1584,7 @@ class SettingsActivity : Activity() {
                                 fill()
                             }
                         })
-                        content.addView(row, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(6) })
+                        content.addView(row, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(4) })
                     }
                 }
                 val input = SettingsUi.styledInput(this, hintText = getString(R.string.caption_base_placeholder)).apply {
@@ -1711,16 +1688,14 @@ class SettingsActivity : Activity() {
             return
         }
 
-        // 先从各页输入框收集最新数值，确保预览与屏幕上填的参数严格一致
         collectTextFieldsIntoCurrent()
-
         val engine = KuchiguseEngine
         val previews = engine.previewChunks(raw, current)
         testerOriginal = raw
         testerActive = true
 
         val ss = SpannableStringBuilder()
-        val pink = 0xFFFF7FA8.toInt()
+        val highlight = col(R.color.accent)
         previews.forEach { p ->
             val (lead, rawBody, trail) = engine.splitChunkWhitespace(p.text)
             if (rawBody.isEmpty()) {
@@ -1748,7 +1723,7 @@ class SettingsActivity : Activity() {
                         }
                     }
                     if (affixEnd > affixStart) {
-                        ss.setSpan(ForegroundColorSpan(pink), affixStart, affixEnd, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                        ss.setSpan(ForegroundColorSpan(highlight), affixStart, affixEnd, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
                         ss.setSpan(StyleSpan(Typeface.BOLD), affixStart, affixEnd, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
                     }
                 }
@@ -1758,8 +1733,8 @@ class SettingsActivity : Activity() {
                 ss.append(lead)
                 ss.append(core)
                 val start = ss.length
-                ss.append(String.format(Locale.ROOT, "%.0f%%", p.probability * 100))
-                ss.setSpan(ForegroundColorSpan(pink), start, ss.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                ss.append(String.format(Locale.ROOT, " %.0f%%", p.probability * 100))
+                ss.setSpan(ForegroundColorSpan(highlight), start, ss.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
                 ss.setSpan(StyleSpan(Typeface.BOLD), start, ss.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
                 ss.append(decor)
                 ss.append(trail)
@@ -1792,20 +1767,35 @@ class SettingsActivity : Activity() {
     // Load, Sync & Save
     // =========================================================================
 
+    private fun openSessionListsPage() {
+        try {
+            startActivity(Intent().setClassName(ConfigBridge.HOST_PACKAGE, ConfigBridge.LISTS_ACTIVITY))
+        } catch (t: Throwable) {
+            Log.w(LOGTAG, "open lists page failed", t)
+            Toast.makeText(this, R.string.open_lists_failed_toast, Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun refreshSessionListCount() {
+        val total = current.singleWhitelist.size + current.singleBlacklist.size +
+            current.groupWhitelist.size + current.groupBlacklist.size
+        sessionListsCountTv.text = if (total > 0) "$total 个" else "空"
+    }
+
     private fun loadIntoFields() {
         isBindingUi = true
         try {
-            enableSwitch.isChecked = current.enabled
-            quickFloatSwitch.isChecked = current.floatEnabled
-            systemFloatSwitch.isChecked = current.floatEnabled
+            homeEnableSwitch.isChecked = current.enabled
+            homeFloatSwitch.isChecked = current.floatEnabled
+            subFloatSwitch.isChecked = current.floatEnabled
 
-            selectTailModeBar(tailModeOrder.indexOf(current.tailParticleMode).coerceAtLeast(0))
+            selectTailModeCheck(tailModeOrder.indexOf(current.tailParticleMode).coerceAtLeast(0))
             refreshTailParticleUi()
 
-            selectScopeBar(if (current.scope == Scope.WHOLE_MESSAGE) 1 else 0)
+            selectScopeCheck(if (current.scope == Scope.WHOLE_MESSAGE) 1 else 0)
             allowPrefixSuffixSwitch.isChecked = current.allowPrefixSuffixTogether
             affixRepeatPenaltyEdit.setText(formatPercent(current.affixRepeatPenalty))
-            selectPanguBar(panguOrder.indexOf(current.panguMode).coerceAtLeast(0))
+            selectPanguCheck(panguOrder.indexOf(current.panguMode).coerceAtLeast(0))
             affixSpaceLatinSwitch.isChecked = current.affixSpaceLatinLatin
             affixTailTildeSwitch.isChecked = current.affixTailTilde
             botChinesePeriodSwitch.isChecked = current.botChinesePeriod
@@ -1823,8 +1813,8 @@ class SettingsActivity : Activity() {
             imageDescMasterSwitch.isChecked = current.imageDescMode != ImageDescMode.OFF
             refreshImageDescUi()
 
-            selectSingleModeBar(if (current.singleListMode == ListMode.WHITELIST) 1 else 0)
-            selectGroupModeBar(if (current.groupListMode == ListMode.WHITELIST) 1 else 0)
+            selectSingleModeCheck(if (current.singleListMode == ListMode.WHITELIST) 1 else 0)
+            selectGroupModeCheck(if (current.groupListMode == ListMode.WHITELIST) 1 else 0)
             refreshSessionListCount()
 
             ignoreUrlSwitch.isChecked = current.ignoreUrl
@@ -1838,7 +1828,7 @@ class SettingsActivity : Activity() {
 
             refreshAffixes()
             refreshReplacements()
-            refreshHeroSummary()
+            refreshHomeSummaries()
         } finally {
             isBindingUi = false
         }
@@ -1872,7 +1862,6 @@ class SettingsActivity : Activity() {
     }
 
     private fun persistConfig(showToast: Boolean) {
-        // 合并磁盘上可能刚刚被悬浮面板或名单页修改过的四份会话名单，防止覆盖
         val onDisk = ConfigBridge.read(ConfigBridge.appFile(this))
         val merged = current.copy(
             singleWhitelist = onDisk.singleWhitelist,
@@ -1906,7 +1895,7 @@ class SettingsActivity : Activity() {
     private fun confirmResetConfig() {
         AlertDialog.Builder(this)
             .setTitle(R.string.reset_config_label)
-            .setMessage("确定要删除配置文件并将所有参数、口癖与语气词规则恢复为初始默认值吗？")
+            .setMessage("确定要删除配置文件并将所有参数、口癖与语气词规则恢复为默认值吗？")
             .setPositiveButton(R.string.ok) { _, _ ->
                 skipSaveOnPause = true
                 ConfigBridge.delete(this)
@@ -1933,16 +1922,8 @@ class SettingsActivity : Activity() {
 
     private fun fieldTitle(text: String): TextView = TextView(this).apply {
         this.text = text
-        textSize = 13f
-        typeface = Typeface.DEFAULT_BOLD
-        setTextColor(col(R.color.text_primary))
-        setPadding(0, dp(2), 0, dp(2))
-    }
-
-    private fun captionText(text: String): TextView = TextView(this).apply {
-        this.text = text
-        textSize = 12f
+        textSize = 13.5f
         setTextColor(col(R.color.text_secondary))
-        setPadding(0, dp(3), 0, 0)
+        setPadding(0, dp(2), 0, dp(2))
     }
 }

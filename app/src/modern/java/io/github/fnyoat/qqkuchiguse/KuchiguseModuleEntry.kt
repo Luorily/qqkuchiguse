@@ -171,30 +171,43 @@ class KuchiguseModuleEntry : XposedModule() {
     }
 
     private fun hookQqSettingsEntry(loader: ClassLoader) {
+        val clickInstaller: (Method, (Any?) -> Boolean) -> Unit = { clickMethod, handler ->
+            installHook(clickMethod, object : XposedInterface.Hooker {
+                override fun intercept(clickChain: XposedInterface.Chain): Any? {
+                    if (handler(clickChain.thisObject)) {
+                        return null
+                    }
+                    return clickChain.proceed()
+                }
+            }, "${clickMethod.declaringClass.simpleName}.${clickMethod.name} -> setting click")
+        }
         try {
-            val methods = QqSettingsInjector.findConfigProviderMethods(loader)
-            for (m in methods) {
+            for (m in QqSettingsInjector.findConfigProviderMethods(loader)) {
                 installHook(m, object : XposedInterface.Hooker {
                     override fun intercept(chain: XposedInterface.Chain): Any? {
                         val original = chain.proceed()
-                        val ctx = chain.args.getOrNull(0) as? Context
                         return QqSettingsInjector.onConfigProviderBuilt(
-                            context = ctx,
+                            thisObj = chain.thisObject,
+                            args = chain.args.toTypedArray(),
                             originalResult = original,
                             loader = loader,
-                            installClickHook = { clickMethod, handler ->
-                                installHook(clickMethod, object : XposedInterface.Hooker {
-                                    override fun intercept(clickChain: XposedInterface.Chain): Any? {
-                                        if (handler(clickChain.thisObject)) {
-                                            return null
-                                        }
-                                        return clickChain.proceed()
-                                    }
-                                }, "${clickMethod.declaringClass.simpleName}.${clickMethod.name} -> setting click")
-                            },
+                            installClickHook = clickInstaller,
                         )
                     }
                 }, "${m.declaringClass.simpleName}.${m.name} -> QQ settings entry")
+            }
+            for (target in QqSettingsInjector.findQuiAdapterTargets(loader)) {
+                val exec = target as? java.lang.reflect.Executable ?: continue
+                installHook(exec, object : XposedInterface.Hooker {
+                    override fun intercept(chain: XposedInterface.Chain): Any? {
+                        QqSettingsInjector.onQuiAdapterGroupsPassed(
+                            args = chain.args.toTypedArray(),
+                            loader = loader,
+                            installClickHook = clickInstaller,
+                        )
+                        return chain.proceed()
+                    }
+                }, "${target.declaringClass.simpleName}.${target.name} -> QUI settings adapter")
             }
         } catch (t: Throwable) {
             Log.w(TAG, "hookQqSettingsEntry failed: ${t.message}", t)

@@ -2,7 +2,7 @@
 <resources>
 
     <string name="app_name">qqkuchiguse</string>
-    <string name="settings_title">Kuchiguse</string>
+    <string name="settings_title">口癖设置</string>
 
     <!-- 顶栏与导航标签 -->
     <string name="nav_overview">概览</string>
@@ -12,7 +12,7 @@
 
     <string name="status_active">运行中</string>
     <string name="status_paused">已停用</string>
-    <string name="qq_setting_entry_tip">已注入「QQ → 设置 → Kuchiguse」，关闭悬浮球后仍可随时进入。</string>
+    <string name="qq_setting_entry_tip">已嵌入「QQ → 设置 → 通用」正下方，关闭悬浮球后仍可随时进入。</string>
 
     <string name="tester_section">实时效果检测台</string>
     <string name="tester_hint">输入任意聊天文本或点选下方示例，即时模拟分句、语气词处理与命中概率（不消耗真实计数）。</string>
@@ -24,7 +24,7 @@
     <string name="enable_module">模块总开关</string>
     <string name="enable_module_hint">全局启用或暂停自动口癖改写，关闭不会丢失已有配置</string>
     <string name="float_enable">聊天界面显示悬浮球</string>
-    <string name="float_enable_hint">关闭后隐藏聊天页悬浮球，可随时从「QQ → 设置 → Kuchiguse」重新打开本页</string>
+    <string name="float_enable_hint">关闭后仍可从「QQ 设置 → 通用」下方打开口癖设置</string>
 
     <string name="scope_label">口癖抽签范围</string>
     <string name="scope_sentence">逐句独立抽签</string>
@@ -185,7 +185,7 @@
     <string name="saved_toast">已保存并同步生效</string>
 
     <string name="debug_title">Kuchiguse 模块说明</string>
-    <string name="debug_body">配置界面运行在 QQ 宿主进程内，无需授予额外存储权限。\n\n如何进入设置页（任选其一）\n1. 在 LSPosed 中启用本模块，勾选作用域「QQ（com.tencent.mobileqq）」，强行停止并重启 QQ。\n2. 打开「QQ → 左上角头像 → 设置」，在设置页顶部点击「Kuchiguse」即可进入完整设置页（即使关闭了聊天悬浮球也随时可用）。\n3. 或在聊天界面点击悬浮球，点右上角「⚙」齿轮进入。\n\n排查指南\n· 若 QQ 设置页未出现入口，请确认已彻底重启 QQ 主进程。\n· 日志排查命令：adb logcat -s KuchiguseSettingHook:V QQKuchiguse.ActProxy:V KuchiguseEntry:V</string>
+    <string name="debug_body">配置界面运行在 QQ 宿主进程内，无需授予额外存储权限。\n\n如何进入口癖设置（任选其一）\n1. 在 LSPosed 中启用本模块，勾选作用域「QQ（com.tencent.mobileqq）」，强行停止并重启 QQ。\n2. 打开「QQ → 设置」，在「功能」分组的「通用」正下方点击「口癖设置」即可进入（即使关闭了聊天悬浮球也随时可用）。\n3. 或在聊天界面点击悬浮球，点右上角「⚙」齿轮进入。\n\n排查指南\n· 若 QQ 设置页未出现入口，请确认已彻底重启 QQ 主进程。\n· 日志排查命令：adb logcat -s KuchiguseSettingHook:V QQKuchiguse.ActProxy:V KuchiguseEntry:V</string>
     <string name="debug_version_line">模块版本：%1$s</string>
     <string name="debug_qq_line">检测到宿主 QQ：%1$s</string>
 
