@@ -168,39 +168,41 @@ class SessionListsActivity : Activity() {
         }
     }
 
-    private fun tab(id: ListId): TextView = TextView(this).apply {
-        text = getString(
-            when (id) {
-                ListId(false, ListMode.WHITELIST) -> R.string.tab_single_whitelist
-                ListId(false, ListMode.BLACKLIST) -> R.string.tab_single_blacklist
-                ListId(true, ListMode.WHITELIST) -> R.string.tab_group_whitelist
-                else -> R.string.tab_group_blacklist
-            },
-        )
-        textSize = 12.5f
-        gravity = Gravity.CENTER
-        val picked = id == selected
-        val effective = id.mode == current.listModeFor(id.isGroup)
+    private fun tab(id: ListId): TextView {
         val brand = SettingsUi.accentColor(this)
         val brandWash = SettingsUi.accentWashColor(this)
-        setTextColor(
-            when {
-                picked -> brand
-                effective -> col(R.color.ok)
-                else -> col(R.color.text_secondary)
-            },
-        )
-        typeface = if (picked || effective) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
-        background = SettingsUi.roundedBg(
-            fillColor = if (picked) brandWash else col(R.color.card),
-            radiusPx = dp(8).toFloat(),
-            strokeColor = if (picked) brand else 0,
-        )
-        setPadding(dp(4), dp(9), dp(4), dp(9))
-        setOnClickListener {
-            if (id == selected) return@setOnClickListener
-            selected = id
-            refresh()
+        return TextView(this).apply {
+            text = getString(
+                when (id) {
+                    ListId(false, ListMode.WHITELIST) -> R.string.tab_single_whitelist
+                    ListId(false, ListMode.BLACKLIST) -> R.string.tab_single_blacklist
+                    ListId(true, ListMode.WHITELIST) -> R.string.tab_group_whitelist
+                    else -> R.string.tab_group_blacklist
+                },
+            )
+            textSize = 12.5f
+            gravity = Gravity.CENTER
+            val picked = id == selected
+            val effective = id.mode == current.listModeFor(id.isGroup)
+            setTextColor(
+                when {
+                    picked -> brand
+                    effective -> col(R.color.ok)
+                    else -> col(R.color.text_secondary)
+                },
+            )
+            typeface = if (picked || effective) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+            background = SettingsUi.roundedBg(
+                fillColor = if (picked) brandWash else col(R.color.card),
+                radiusPx = dp(8).toFloat(),
+                strokeColor = if (picked) brand else 0,
+            )
+            setPadding(dp(4), dp(9), dp(4), dp(9))
+            setOnClickListener {
+                if (id == selected) return@setOnClickListener
+                selected = id
+                refresh()
+            }
         }
     }
 

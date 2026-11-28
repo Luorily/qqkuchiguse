@@ -114,8 +114,8 @@ object QqSettingsInjector {
                 }
             }
         }
-        // 扫描 setting.main 包下常见的单字母混淆类（如 NewSettingConfigProvider 被混淆为 a..h）
-        for (ch in 'a'..'h') {
+        // 扫描 setting.main 包下常见的单字母混淆类（如 QQ 9.2.30+ NewSettingConfigProvider 被混淆为 b）
+        for (ch in 'a'..'z') {
             runCatching {
                 Class.forName("com.tencent.mobileqq.setting.main.$ch", false, loader)
             }.getOrNull()?.let { cls ->
@@ -381,11 +381,16 @@ object QqSettingsInjector {
         var hasCompanion = false
         for (g in groups) {
             if (g == null) continue
+            // QQNT NewSettingConfigProvider / setting.main.b 返回的 ItemProcessorGroup 直接持有组标题 "功能" / "隐私"
             if (hasLabelDeep(g, ctx, "功能", maxDepth = 1) || hasLabelDeep(g, ctx, "隐私", maxDepth = 1)) {
-                hasCompanion = true
+                return true
             }
             for (item in accessor.read(g)) {
                 if (item == null) continue
+                val clsName = item.javaClass.name
+                if (clsName.startsWith("com.tencent.mobileqq.setting.main.processor.")) {
+                    return true
+                }
                 if (hasLabelDeep(item, ctx, "通用") || hasLabelDeep(item, ctx, "General")) hasGeneral = true
                 if (hasLabelDeep(item, ctx, "消息通知") || hasLabelDeep(item, ctx, "隐私设置") ||
                     hasLabelDeep(item, ctx, "账号与安全") || hasLabelDeep(item, ctx, "模式选择")
@@ -422,7 +427,7 @@ object QqSettingsInjector {
             }
         }
 
-        // 1) 优先定位包含「通用」条目的 Group，记录其索引并紧跟插在「通用」下方（index + 1）
+        // 1) 优先定位组标题为「功能」的 Group，插入到该分组的最底部（即「通用」正下方）
         var targetGroup: Any? = null
         var targetItems: List<Any?>? = null
         var insertIndex = -1
@@ -430,34 +435,50 @@ object QqSettingsInjector {
 
         for (g in groups) {
             if (g == null) continue
-            val items = accessor.read(g)
-            for (i in items.indices) {
-                val item = items[i] ?: continue
-                if (hasLabelDeep(item, ctx, "通用") || hasLabelDeep(item, ctx, "General")) {
+            if (hasLabelDeep(g, ctx, "功能", maxDepth = 1)) {
+                val items = accessor.read(g)
+                if (items.isNotEmpty()) {
                     targetGroup = g
                     targetItems = items
-                    insertIndex = i + 1
-                    templateItem = item
+                    // 若组内能直接认出「通用」则插在其后，否则直接放在「功能」组最末尾
+                    var genIdx = -1
+                    for (i in items.indices) {
+                        val it = items[i] ?: continue
+                        val sn = it.javaClass.simpleName
+                        if (hasLabelDeep(it, ctx, "通用") || sn.contains("General", ignoreCase = true) ||
+                            sn.contains("Common", ignoreCase = true)
+                        ) {
+                            genIdx = i
+                            templateItem = it
+                            break
+                        }
+                    }
+                    insertIndex = if (genIdx >= 0) genIdx + 1 else items.size
+                    if (templateItem == null) templateItem = items.lastOrNull { it != null }
                     break
                 }
             }
-            if (targetGroup != null) break
         }
 
-        // 2) 若未直接命中「通用」文本，定位组标题为「功能」的 Group 插在组末
+        // 2) 若组标题未直接命中「功能」，按条目文本或 Processor 类名定位包含「通用 / 消息通知」的分组
         if (targetGroup == null) {
             for (g in groups) {
                 if (g == null) continue
-                if (hasLabelDeep(g, ctx, "功能", maxDepth = 1)) {
-                    val items = accessor.read(g)
-                    if (items.isNotEmpty()) {
+                val items = accessor.read(g)
+                for (i in items.indices) {
+                    val item = items[i] ?: continue
+                    val sn = item.javaClass.simpleName
+                    if (hasLabelDeep(item, ctx, "通用") || hasLabelDeep(item, ctx, "General") ||
+                        sn.contains("General", ignoreCase = true)
+                    ) {
                         targetGroup = g
                         targetItems = items
-                        insertIndex = items.size
-                        templateItem = items.lastOrNull { it != null }
+                        insertIndex = i + 1
+                        templateItem = item
                         break
                     }
                 }
+                if (targetGroup != null) break
             }
         }
 
@@ -487,7 +508,7 @@ object QqSettingsInjector {
         if (ok) {
             ownedItems.add(createdItem)
         }
-        Log.i(TAG, "inserted '$ENTRY_TITLE' below 通用 at index=$safeIdx (success=$ok, group=${group.javaClass.name})")
+        Log.i(TAG, "inserted '$ENTRY_TITLE' at bottom of 功能 group (index=$safeIdx/${oldList.size}, ok=$ok, item=${createdItem.javaClass.name})")
         return ok
     }
 
@@ -503,9 +524,23 @@ object QqSettingsInjector {
         val iconRes = resolveFallbackIconRes(ctx)
         val status = statusShort(ctx)
 
-        // 收集整个设置页里所有已存在的子字段对象（含 QWish / Java脚本 已经构造好的 Left(Drawable, CharSequence) 类！）
-        val liveSubClasses = collectLiveSubClasses(allLiveItems)
+        // 1) 若当前处于 ConfigProvider 的 ItemProcessor 阶段（sample 是 AbstractItemProcessor 子类，无明文字段），
+        //    直接定位同继承体系下的原生 SimpleItemProcessor 构造标准条目并绑定点击回调！
+        val nativeProcessor = tryBuildNativeSimpleItemProcessor(
+            sampleProcessor = sample,
+            allLiveItems = allLiveItems,
+            itemBaseType = itemBaseType,
+            ctx = ctx,
+            iconRes = iconRes,
+            loader = loader,
+            installClickHook = installClickHook,
+        )
+        if (nativeProcessor != null) {
+            return nativeProcessor
+        }
 
+        // 2) 若当前处于 QUIListItemAdapter 的 SingleLineConfig 阶段，克隆「通用」配置并替换为自绘图标与标题
+        val liveSubClasses = collectLiveSubClasses(allLiveItems)
         val cloned = cloneAndCustomizeSample(
             sample = sample,
             ctx = ctx,
@@ -519,17 +554,147 @@ object QqSettingsInjector {
             bindClickHandlers(cloned, cloned.javaClass, ctx, loader, installClickHook)
             return cloned
         }
+        return null
+    }
 
-        var sup: Class<*>? = sample.javaClass
-        while (sup != null && sup != Any::class.java) {
-            if (sup.name.startsWith("com.tencent.mobileqq.setting.processor") && !Modifier.isAbstract(sup.modifiers)) {
-                val proc = instantiateProcessor(sup, ctx, iconRes, status)
-                if (proc != null && (itemBaseType == Any::class.java || itemBaseType.isAssignableFrom(proc.javaClass))) {
-                    bindClickHandlers(proc, sup, ctx, loader, installClickHook)
-                    return proc
+    /**
+     * 针对 QQ 8.9.70 ~ 9.3.x+ 的 `MainSettingConfigProvider` / `NewSettingConfigProvider`（含混淆后的 `setting.main.b`）：
+     *  1. 从存活条目或 `AccountSecurityItemProcessor` 取得抽象基类 `kAbstractItemProcessor`；
+     *  2. 在存活条目类及同包（如 `com.tencent.mobileqq.setting.processor.a..z` 或重打包包名）中定位唯一的
+     *     `SimpleItemProcessor`（构造器为 `(Context, int, CharSequence, int[, String])`，且含 `(Function0) -> void` 点击方法）；
+     *  3. 构造原生条目实例并通过 `Function0<Unit>` 动态代理绑定点击（妥善处理 `equals`/`hashCode`/`toString` 防止拆箱 NPE）。
+     */
+    private fun tryBuildNativeSimpleItemProcessor(
+        sampleProcessor: Any,
+        allLiveItems: List<Any>,
+        itemBaseType: Class<*>,
+        ctx: Context,
+        iconRes: Int,
+        loader: ClassLoader,
+        installClickHook: ((Method, (thisObj: Any?) -> Boolean) -> Unit)?,
+    ): Any? {
+        var abstractBase: Class<*>? = null
+        for (known in arrayOf(
+            "com.tencent.mobileqq.setting.main.processor.AccountSecurityItemProcessor",
+            "com.tencent.mobileqq.setting.main.processor.AboutItemProcessor",
+        )) {
+            val k = runCatching { Class.forName(known, false, loader) }.getOrNull()
+            if (k?.superclass != null && k.superclass != Any::class.java) {
+                abstractBase = k.superclass
+                break
+            }
+        }
+        if (abstractBase == null) {
+            val sup = sampleProcessor.javaClass.superclass
+            if (sup != null && sup != Any::class.java && sup.name.startsWith("com.tencent.")) {
+                abstractBase = sup
+            }
+        }
+        val baseCls = abstractBase ?: return null
+        if (itemBaseType != Any::class.java && !itemBaseType.isAssignableFrom(baseCls)) return null
+
+        val candidateClasses = LinkedHashSet<Class<*>>()
+        for (live in allLiveItems) {
+            if (live.javaClass.superclass == baseCls) {
+                candidateClasses.add(live.javaClass)
+            }
+        }
+        val pkgNames = LinkedHashSet<String>()
+        baseCls.name.substringBeforeLast('.', "").takeIf { it.isNotEmpty() }?.let { pkgNames.add(it) }
+        pkgNames.add("com.tencent.mobileqq.setting.processor")
+
+        for (pkg in pkgNames) {
+            runCatching { Class.forName("$pkg.SimpleItemProcessor", false, loader) }.getOrNull()?.let {
+                if (it.superclass == baseCls) candidateClasses.add(it)
+            }
+            for (ch in 'a'..'z') {
+                runCatching { Class.forName("$pkg.$ch", false, loader) }.getOrNull()?.let {
+                    if (it.superclass == baseCls) candidateClasses.add(it)
                 }
             }
-            sup = sup.superclass
+            for (c1 in 'a'..'c') {
+                for (c2 in 'a'..'z') {
+                    runCatching { Class.forName("$pkg.$c1$c2", false, loader) }.getOrNull()?.let {
+                        if (it.superclass == baseCls) candidateClasses.add(it)
+                    }
+                }
+            }
+        }
+
+        for (cls in candidateClasses) {
+            if (Modifier.isAbstract(cls.modifiers)) continue
+            val ctor5 = runCatching {
+                cls.getDeclaredConstructor(
+                    Context::class.java,
+                    Int::class.javaPrimitiveType,
+                    CharSequence::class.java,
+                    Int::class.javaPrimitiveType,
+                    String::class.java,
+                )
+            }.getOrNull()
+            val ctor4 = if (ctor5 == null) {
+                runCatching {
+                    cls.getDeclaredConstructor(
+                        Context::class.java,
+                        Int::class.javaPrimitiveType,
+                        CharSequence::class.java,
+                        Int::class.javaPrimitiveType,
+                    )
+                }.getOrNull()
+            } else {
+                null
+            }
+            if (ctor5 == null && ctor4 == null) continue
+
+            val fn0Methods = cls.declaredMethods.filter { m ->
+                m.returnType == Void.TYPE &&
+                    m.parameterTypes.size == 1 &&
+                    m.parameterTypes[0].name == "kotlin.jvm.functions.Function0"
+            }.sortedBy { it.name }
+
+            if (fn0Methods.isEmpty()) continue
+
+            val instance = runCatching {
+                if (ctor5 != null) {
+                    ctor5.isAccessible = true
+                    // 第 5 个参数为 tianshuPath: String?，必须传 null
+                    ctor5.newInstance(ctx, ENTRY_ID, ENTRY_TITLE, iconRes, null)
+                } else {
+                    ctor4!!.isAccessible = true
+                    ctor4.newInstance(ctx, ENTRY_ID, ENTRY_TITLE, iconRes)
+                }
+            }.getOrNull() ?: continue
+
+            // 按方法名升序取第一个 (Function0) -> void 即 onClick 回调 setter
+            val clickSetter = fn0Methods.first().apply { isAccessible = true }
+            val fn0Type = clickSetter.parameterTypes[0]
+            val fnLoader = fn0Type.classLoader ?: loader
+            val unitObj = runCatching {
+                fnLoader.loadClass("kotlin.Unit").getField("INSTANCE").get(null)
+            }.getOrNull()
+
+            val clickProxy = Proxy.newProxyInstance(fnLoader, arrayOf(fn0Type)) { proxy, method, args ->
+                when (method.name) {
+                    "invoke" -> {
+                        openSettingsSafely(ctx)
+                        unitObj
+                    }
+                    "equals" -> proxy === args?.firstOrNull()
+                    "hashCode" -> System.identityHashCode(proxy)
+                    "toString" -> "KuchiguseClickProxy"
+                    else -> null
+                }
+            }
+            val bound = runCatching {
+                clickSetter.invoke(instance, clickProxy)
+                true
+            }.getOrDefault(false)
+
+            if (!bound) {
+                bindClickHandlers(instance, cls, ctx, loader, installClickHook)
+            }
+            Log.i(TAG, "built native SimpleItemProcessor via ${cls.name} (ctor=${if (ctor5 != null) 5 else 4}, setter=${clickSetter.name})")
+            return instance
         }
         return null
     }
@@ -885,23 +1050,31 @@ object QqSettingsInjector {
         }.getOrNull()
 
         val fn0Proxy = fn0Class?.let { fnCls ->
-            Proxy.newProxyInstance(loader, arrayOf(fnCls)) { _, method, _ ->
-                if (method.name == "invoke") {
-                    openSettingsSafely(ctx)
-                    unitInstance
-                } else {
-                    null
+            Proxy.newProxyInstance(loader, arrayOf(fnCls)) { proxy, method, args ->
+                when (method.name) {
+                    "invoke" -> {
+                        openSettingsSafely(ctx)
+                        unitInstance
+                    }
+                    "equals" -> proxy === args?.firstOrNull()
+                    "hashCode" -> System.identityHashCode(proxy)
+                    "toString" -> "KuchiguseFn0Proxy"
+                    else -> null
                 }
             }
         }
         val fn1Proxy = fn1Class?.let { fnCls ->
-            Proxy.newProxyInstance(loader, arrayOf(fnCls)) { _, method, args ->
-                if (method.name == "invoke") {
-                    val vCtx = (args?.firstOrNull() as? View)?.context ?: ctx
-                    openSettingsSafely(vCtx)
-                    unitInstance
-                } else {
-                    null
+            Proxy.newProxyInstance(loader, arrayOf(fnCls)) { proxy, method, args ->
+                when (method.name) {
+                    "invoke" -> {
+                        val vCtx = (args?.firstOrNull() as? View)?.context ?: ctx
+                        openSettingsSafely(vCtx)
+                        unitInstance
+                    }
+                    "equals" -> proxy === args?.firstOrNull()
+                    "hashCode" -> System.identityHashCode(proxy)
+                    "toString" -> "KuchiguseFn1Proxy"
+                    else -> null
                 }
             }
         }
@@ -1015,13 +1188,18 @@ object QqSettingsInjector {
                     tag = DECOR_WATCHER_TAG
                     visibility = View.GONE
                 }, 0, 0)
-                recycler.viewTreeObserver.addOnGlobalLayoutListener(
-                    ViewTreeObserver.OnGlobalLayoutListener {
+                    val onLayout = ViewTreeObserver.OnGlobalLayoutListener {
                         if (!activity.isFinishing && !activity.isDestroyed) {
                             enhanceRenderedRowInTree(recycler, activity)
                         }
-                    },
-                )
+                    }
+                    val onScroll = ViewTreeObserver.OnScrollChangedListener {
+                        if (!activity.isFinishing && !activity.isDestroyed) {
+                            enhanceRenderedRowInTree(recycler, activity)
+                        }
+                    }
+                    recycler.viewTreeObserver.addOnGlobalLayoutListener(onLayout)
+                    recycler.viewTreeObserver.addOnScrollChangedListener(onScroll)
             }
         }
     }
@@ -1219,9 +1397,8 @@ object QqSettingsInjector {
     }
 
     /**
-     * 终极保底：若数据层所有反射路径因极端魔改/混淆均未写入，检查屏幕上是否已有「口癖设置」：
-     *  - 若「通用」行位于分组 `LinearLayout` 卡片容器内，直接在该 `LinearLayout` 的「通用」下一位插入同款行；
-     *  - 若是独立 ViewHolder 的 `RecyclerView` 或 `ScrollView`，挂载紧随列表滚动的原生风格卡片，保证 100% 不失联。
+     * 视图级非漂浮回退（仅用于远古非 RecyclerView 的线性设置布局，彻底移除 RecyclerView 顶部悬浮卡片，杜绝任何滚动漂浮 Bug；
+     * 极端情况保底已由 LSPosed 模块设置 / 桌面图标页的「立即跳转打开口癖设置」按钮承接）。
      */
     private fun ensureFallbackIfStillMissing(activity: Activity, decor: ViewGroup) {
         val existingFallback = decor.findViewWithTag<View>(FALLBACK_VIEW_TAG)
@@ -1229,18 +1406,13 @@ object QqSettingsInjector {
             existingFallback.findViewWithTag<TextView>("status")?.text = statusShort(activity)
             return
         }
-        // 数据层已成功渲染上屏则直接返回；若「通用」与下方「隐私」均已在屏上但仍不见「口癖设置」，说明数据层未生效，必须走视图保底
         val content = activity.findViewById<ViewGroup>(android.R.id.content) ?: decor
-        if (findExactTextView(content, ENTRY_TITLE) != null) {
-            return
-        }
-        val generalTv = findExactTextView(content, "通用")
-        val privacyVisible = findExactTextView(content, "隐私") != null || findExactTextView(content, "隐私设置") != null
-        if (ownedItems.isNotEmpty() && !(generalTv != null && privacyVisible)) {
+        if (findExactTextView(content, ENTRY_TITLE) != null || ownedItems.isNotEmpty()) {
             return
         }
 
-        // 优先找屏幕上「通用」所在的分组垂直 LinearLayout（非 RecyclerView 本身）
+        // 1) 若「通用」位于同一个非 RecyclerView 的分组垂直 LinearLayout 卡片内，直接插在「通用」下方
+        val generalTv = findExactTextView(content, "通用")
         if (generalTv != null) {
             var p = generalTv.parent
             var childUnderGroup: View = generalTv
@@ -1251,7 +1423,7 @@ object QqSettingsInjector {
                     val idx = p.indexOfChild(childUnderGroup).let { if (it >= 0) it + 1 else p.childCount }
                     p.addView(buildQuiDividerView(activity), idx)
                     p.addView(buildQuiFallbackRow(activity, standaloneCard = false), idx + 1)
-                    Log.i(TAG, "mounted view fallback directly inside 功能 LinearLayout below 通用")
+                    Log.i(TAG, "mounted view row directly inside 功能 LinearLayout below 通用")
                     return
                 }
                 childUnderGroup = p
@@ -1259,7 +1431,7 @@ object QqSettingsInjector {
             }
         }
 
-        // 老版本 ScrollView -> LinearLayout
+        // 2) 老版本 QQ（8.9.70 以下）ScrollView -> LinearLayout：跟随列表自然滚动插在「通用」后
         val scrollLinear = findScrollLinearContainer(content)
         if (scrollLinear != null) {
             var insertAt = scrollLinear.childCount
@@ -1270,45 +1442,7 @@ object QqSettingsInjector {
                 }
             }
             scrollLinear.addView(buildQuiFallbackRow(activity, standaloneCard = true), insertAt)
-            return
         }
-
-        // 最后兜底：挂载在 RecyclerView 所在容器（向上寻址到支持叠放的 ViewGroup，确保任何自定义刷新容器都不漏挂）
-        val recycler = findViewByClassHint(content, "RecyclerView") as? ViewGroup ?: return
-        var anchor: View = recycler
-        var hostParent = recycler.parent as? ViewGroup
-        while (hostParent != null && hostParent !== content &&
-            hostParent !is LinearLayout && hostParent !is FrameLayout &&
-            hostParent !is RelativeLayout && !hostParent.javaClass.name.contains("ConstraintLayout")
-        ) {
-            anchor = hostParent
-            hostParent = hostParent.parent as? ViewGroup
-        }
-        val parent = hostParent ?: return
-        val card = buildQuiFallbackRow(activity, standaloneCard = true)
-        if (parent is LinearLayout && parent.orientation == LinearLayout.VERTICAL) {
-            val idx = parent.indexOfChild(anchor).coerceAtLeast(0)
-            parent.addView(card, idx)
-        } else {
-            val density = activity.resources.displayMetrics.density
-            val cardSpace = (62 * density).toInt()
-            recycler.clipToPadding = false
-            recycler.setPadding(recycler.paddingLeft, recycler.paddingTop + cardSpace, recycler.paddingRight, recycler.paddingBottom)
-            val topMarginPx = (anchor.top + recycler.paddingTop - cardSpace + (6 * density).toInt()).coerceAtLeast(0)
-            val lp: ViewGroup.MarginLayoutParams = when (parent) {
-                is FrameLayout -> FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
-                is RelativeLayout -> RelativeLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
-                else -> ViewGroup.MarginLayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
-            }.apply { topMargin = topMarginPx }
-            parent.addView(card, lp)
-            recycler.viewTreeObserver.addOnScrollChangedListener {
-                val firstChild = recycler.getChildAt(0)
-                if (firstChild != null) {
-                    card.translationY = (firstChild.top - recycler.paddingTop).toFloat().coerceAtMost(0f)
-                }
-            }
-        }
-        Log.i(TAG, "mounted ultimate fallback card on RecyclerView container (${parent.javaClass.simpleName})")
     }
 
     private fun enhanceRenderedRowInTree(root: View, activity: Activity) {

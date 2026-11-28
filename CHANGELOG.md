@@ -8,6 +8,7 @@
 - **全局适配 QQ 简洁模式多彩主题色**：胶囊开关（`QUISwitch` 紧凑比例）、单选对勾 `✓`、主次操作按钮、标签云、会话分组标签与句长概率曲线均动态读取并跟随宿主 QQ 当前简洁主题色（如薄荷青、樱花粉、星空紫、经典蓝及夜间模式），告别固定蓝色。
 
 ### Fixed
+- **彻底解决设置入口置顶漂浮问题，真正嵌入「功能」组最底部**：定位到 QQ 9.1+ / 9.2.30+ 中 `NewSettingConfigProvider`（混淆类名 `setting.main.b`）返回的 `ItemProcessorGroup` 内部子项为无明文字段的 `AbstractItemProcessor` 子类，现通过基类同包反射精准定位唯一的原生 `SimpleItemProcessor`（兼容 4 参与 5 参 `tianshuPath` 构造器）并直接插入 `title == "功能"` 分组末尾（紧跟「通用」下方），同时彻底移除 `RecyclerView` 顶部悬浮叠放卡片。
 - **修复设置页顶栏高度偏高问题**：消除非全面屏穿透窗口下 `DecorView` 已消费状态栏高度后顶栏仍重复叠加 `status_bar_height` 的双倍内边距问题，并将导航栏高度收敛至 `42dp`，与 QQ 原生二级设置页（如「消息通知 / 通用」）顶栏高度像素级对齐。
 
 ### Docs
