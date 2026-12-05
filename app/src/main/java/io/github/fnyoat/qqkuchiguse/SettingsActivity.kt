@@ -11,10 +11,7 @@ import android.content.Intent
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
-import android.os.Build
 import android.os.Bundle
-import android.os.Handler
-import android.os.Looper
 import android.text.Editable
 import android.text.InputType
 import android.text.SpannableStringBuilder
@@ -25,7 +22,6 @@ import android.text.style.StyleSpan
 import android.util.Log
 import android.view.Gravity
 import android.view.View
-import android.view.ViewGroup
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.widget.EditText
@@ -50,7 +46,6 @@ import io.github.fnyoat.qqkuchiguse.config.Replacement
 import io.github.fnyoat.qqkuchiguse.config.Scope
 import io.github.fnyoat.qqkuchiguse.config.TailParticleMode
 import io.github.fnyoat.qqkuchiguse.engine.KuchiguseEngine
-import io.github.fnyoat.qqkuchiguse.hook.KuchiguseCore
 import io.github.fnyoat.qqkuchiguse.ui.FlowLayout
 import io.github.fnyoat.qqkuchiguse.ui.QqKuchiguseIconDrawable
 import io.github.fnyoat.qqkuchiguse.ui.SettingsUi
@@ -89,29 +84,22 @@ class SettingsActivity : Activity() {
         )
     }
 
-    private var current: KuchiguseConfig = KuchiguseConfig()
-    private var configLoad: ConfigBridge.Load = ConfigBridge.Load.Missing
+    private lateinit var current: KuchiguseConfig
+    private lateinit var saved: KuchiguseConfig
+    private var configWarning: View? = null
     private var isBindingUi = false
-    private var skipSaveOnPause = false
+    private var resumedOnce = false
 
-    private val mainHandler = Handler(Looper.getMainLooper())
     private lateinit var topBar: SettingsUi.QuiTopBarHolder
     private lateinit var pageScroll: ScrollView
+    private lateinit var pageContainer: LinearLayout
     private val screenViews = LinkedHashMap<SubPage, View>()
     private var activeScreen: SubPage = SubPage.HOME
 
     // 主列表行右侧状态摘要 TextView
     private lateinit var homeEnableSwitch: Switch
     private lateinit var homeFloatSwitch: Switch
-    private lateinit var sumAffixesTv: TextView
-    private lateinit var sumTailParticleTv: TextView
-    private lateinit var sumFormatTv: TextView
-    private lateinit var sumReplacementsTv: TextView
-    private lateinit var sumProbabilityTv: TextView
-    private lateinit var sumImageCaptionTv: TextView
-    private lateinit var sumSessionScopeTv: TextView
-    private lateinit var sumFiltersTv: TextView
-    private lateinit var sumFloatStyleTv: TextView
+    private val homeSummaries = mutableMapOf<SubPage, TextView>()
 
     // 二级子页面控件
     private lateinit var affixListCard: LinearLayout
@@ -190,37 +178,31 @@ class SettingsActivity : Activity() {
         setTheme(R.style.Theme_Kuchiguse)
         super.onCreate(savedInstanceState)
         title = getString(R.string.settings_title)
-        configLoad = ConfigBridge.load(ConfigBridge.appFile(this))
-        current = (configLoad as? ConfigBridge.Load.Ok)?.cfg ?: KuchiguseConfig()
-        setContentView(buildRootView())
-        loadIntoFields()
+        val load = ConfigBridge.load(ConfigBridge.appFile(this))
+        current = (load as? ConfigBridge.Load.Ok)?.cfg ?: KuchiguseConfig.DEFAULT
+        saved = current
+        setContentView(buildRootView(load is ConfigBridge.Load.Unreadable))
     }
 
     override fun onResume() {
         super.onResume()
-        skipSaveOnPause = false
+        if (!resumedOnce) {
+            resumedOnce = true
+            return
+        }
         val latest = ConfigBridge.load(ConfigBridge.appFile(this))
         if (latest is ConfigBridge.Load.Ok) {
-            val disk = latest.cfg
-            current = current.copy(
-                singleWhitelist = disk.singleWhitelist,
-                singleBlacklist = disk.singleBlacklist,
-                groupWhitelist = disk.groupWhitelist,
-                groupBlacklist = disk.groupBlacklist,
-            )
-            if (::sessionListsCountTv.isInitialized) {
-                refreshSessionListCount()
-                refreshHomeSummaries()
-            }
+            current = current.withSessionListsFrom(latest.cfg)
+            saved = saved.withSessionListsFrom(latest.cfg)
+            if (::sessionListsCountTv.isInitialized) refreshSessionListCount()
+            refreshHomeSummaries()
         }
     }
 
     override fun onPause() {
         super.onPause()
-        if (!skipSaveOnPause && configLoad !is ConfigBridge.Load.Unreadable) {
-            collectTextFieldsIntoCurrent()
-            persistConfig(showToast = false)
-        }
+        collectTextFieldsIntoCurrent()
+        persistConfig(showToast = false)
     }
 
     @Deprecated("Deprecated in Java")
@@ -233,18 +215,11 @@ class SettingsActivity : Activity() {
         super.onBackPressed()
     }
 
-    override fun onDestroy() {
-        runCatching { (findViewById<View>(android.R.id.content) as? ViewGroup)?.removeAllViews() }
-        super.onDestroy()
-        testerActive = false
-        mainHandler.removeCallbacksAndMessages(null)
-    }
-
     // =========================================================================
     // Root Frame & QQ Hierarchical SubPage Navigation
     // =========================================================================
 
-    private fun buildRootView(): View {
+    private fun buildRootView(unreadable: Boolean): View {
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(col(R.color.bg))
@@ -262,12 +237,12 @@ class SettingsActivity : Activity() {
         topBar.actionView.visibility = View.GONE
         root.addView(topBar.view, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
 
-        val container = LinearLayout(this).apply {
+        pageContainer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(16), dp(4), dp(16), dp(32))
         }
 
-        if (configLoad is ConfigBridge.Load.Unreadable) {
+        if (unreadable) {
             val warn = SettingsUi.groupCard(this).apply {
                 addView(TextView(this@SettingsActivity).apply {
                     setText(R.string.config_unreadable_title)
@@ -279,33 +254,38 @@ class SettingsActivity : Activity() {
                     setPadding(0, dp(4), 0, 0)
                 })
             }
-            container.addView(warn, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(10) })
+            pageContainer.addView(warn, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(10) })
+            configWarning = warn
         }
 
-        screenViews[SubPage.HOME] = buildHomePage()
-        screenViews[SubPage.AFFIXES] = buildAffixesSubPage()
-        screenViews[SubPage.TAIL_PARTICLE] = buildTailParticleSubPage()
-        screenViews[SubPage.FORMAT] = buildFormatSubPage()
-        screenViews[SubPage.REPLACEMENTS] = buildReplacementsSubPage()
-        screenViews[SubPage.PROBABILITY] = buildProbabilitySubPage()
-        screenViews[SubPage.IMAGE_CAPTION] = buildImageCaptionSubPage()
-        screenViews[SubPage.SESSION_SCOPE] = buildSessionScopeSubPage()
-        screenViews[SubPage.FILTERS] = buildFiltersSubPage()
-        screenViews[SubPage.FLOAT_STYLE] = buildFloatStyleSubPage()
-        screenViews[SubPage.TESTER] = buildTesterSubPage()
-
-        screenViews.forEach { (page, view) ->
-            view.visibility = if (page == SubPage.HOME) View.VISIBLE else View.GONE
-            container.addView(view, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
-        }
+        pageView(SubPage.HOME)
 
         pageScroll = ScrollView(this).apply {
             isFillViewport = true
             overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
-            addView(container, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+            addView(pageContainer, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
         }
         root.addView(pageScroll, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
         return root
+    }
+
+    private fun pageView(page: SubPage): View = screenViews.getOrPut(page) {
+        val view = when (page) {
+            SubPage.HOME -> buildHomePage()
+            SubPage.AFFIXES -> buildAffixesSubPage()
+            SubPage.TAIL_PARTICLE -> buildTailParticleSubPage()
+            SubPage.FORMAT -> buildFormatSubPage()
+            SubPage.REPLACEMENTS -> buildReplacementsSubPage()
+            SubPage.PROBABILITY -> buildProbabilitySubPage()
+            SubPage.IMAGE_CAPTION -> buildImageCaptionSubPage()
+            SubPage.SESSION_SCOPE -> buildSessionScopeSubPage()
+            SubPage.FILTERS -> buildFiltersSubPage()
+            SubPage.FLOAT_STYLE -> buildFloatStyleSubPage()
+            SubPage.TESTER -> buildTesterSubPage()
+        }
+        bindPage(page)
+        pageContainer.addView(view, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+        view
     }
 
     private fun navigateTo(target: SubPage) {
@@ -314,13 +294,12 @@ class SettingsActivity : Activity() {
         collectTextFieldsIntoCurrent()
         persistConfig(showToast = false)
 
+        screenViews.getValue(activeScreen).visibility = View.GONE
         activeScreen = target
+        pageView(target).visibility = View.VISIBLE
         topBar.titleView.text = target.title
         topBar.actionView.visibility = if (target.showSaveBtn) View.VISIBLE else View.GONE
 
-        screenViews.forEach { (p, v) ->
-            v.visibility = if (p == target) View.VISIBLE else View.GONE
-        }
         if (target == SubPage.HOME) {
             refreshHomeSummaries()
         }
@@ -365,62 +344,21 @@ class SettingsActivity : Activity() {
         baseGroup.addView(floatRow, fullLp)
         page.addView(baseGroup, fullLp)
 
-        // 分组 2：改写规则
-        page.addView(SettingsUi.sectionHeader(this, "改写规则"), fullLp)
-        val ruleGroup = SettingsUi.quiGroupCard(this)
+        fun addPageGroup(title: String, vararg destinations: SubPage) {
+            page.addView(SettingsUi.sectionHeader(this, title), fullLp)
+            val group = SettingsUi.quiGroupCard(this)
+            destinations.forEachIndexed { index, destination ->
+                if (index > 0) group.addView(SettingsUi.quiIndentedDivider(this))
+                val (row, summary) = SettingsUi.quiNavRow(this, destination.title) { navigateTo(destination) }
+                homeSummaries[destination] = summary
+                group.addView(row, fullLp)
+            }
+            page.addView(group, fullLp)
+        }
 
-        val (affixNav, affixVal) = SettingsUi.quiNavRow(this, "前后缀口癖词表") { navigateTo(SubPage.AFFIXES) }
-        sumAffixesTv = affixVal
-        ruleGroup.addView(affixNav, fullLp)
-        ruleGroup.addView(SettingsUi.quiIndentedDivider(this))
-
-        val (tailNav, tailVal) = SettingsUi.quiNavRow(this, "句末语气词处理") { navigateTo(SubPage.TAIL_PARTICLE) }
-        sumTailParticleTv = tailVal
-        ruleGroup.addView(tailNav, fullLp)
-        ruleGroup.addView(SettingsUi.quiIndentedDivider(this))
-
-        val (fmtNav, fmtVal) = SettingsUi.quiNavRow(this, "抽签范围与排版") { navigateTo(SubPage.FORMAT) }
-        sumFormatTv = fmtVal
-        ruleGroup.addView(fmtNav, fullLp)
-        ruleGroup.addView(SettingsUi.quiIndentedDivider(this))
-
-        val (repNav, repVal) = SettingsUi.quiNavRow(this, "正文词语替换") { navigateTo(SubPage.REPLACEMENTS) }
-        sumReplacementsTv = repVal
-        ruleGroup.addView(repNav, fullLp)
-        page.addView(ruleGroup, fullLp)
-
-        // 分组 3：概率与外显
-        page.addView(SettingsUi.sectionHeader(this, "概率与外显"), fullLp)
-        val probGroup = SettingsUi.quiGroupCard(this)
-
-        val (probNav, probVal) = SettingsUi.quiNavRow(this, "命中概率与句长门控") { navigateTo(SubPage.PROBABILITY) }
-        sumProbabilityTv = probVal
-        probGroup.addView(probNav, fullLp)
-        probGroup.addView(SettingsUi.quiIndentedDivider(this))
-
-        val (capNav, capVal) = SettingsUi.quiNavRow(this, "图片与表情外显") { navigateTo(SubPage.IMAGE_CAPTION) }
-        sumImageCaptionTv = capVal
-        probGroup.addView(capNav, fullLp)
-        page.addView(probGroup, fullLp)
-
-        // 分组 4：过滤与会话
-        page.addView(SettingsUi.sectionHeader(this, "过滤与会话"), fullLp)
-        val scopeGroup = SettingsUi.quiGroupCard(this)
-
-        val (sessNav, sessVal) = SettingsUi.quiNavRow(this, "会话黑白名单") { navigateTo(SubPage.SESSION_SCOPE) }
-        sumSessionScopeTv = sessVal
-        scopeGroup.addView(sessNav, fullLp)
-        scopeGroup.addView(SettingsUi.quiIndentedDivider(this))
-
-        val (fltNav, fltVal) = SettingsUi.quiNavRow(this, "内容安全与屏蔽词") { navigateTo(SubPage.FILTERS) }
-        sumFiltersTv = fltVal
-        scopeGroup.addView(fltNav, fullLp)
-        scopeGroup.addView(SettingsUi.quiIndentedDivider(this))
-
-        val (fStyleNav, fStyleVal) = SettingsUi.quiNavRow(this, "悬浮球尺寸与隐私") { navigateTo(SubPage.FLOAT_STYLE) }
-        sumFloatStyleTv = fStyleVal
-        scopeGroup.addView(fStyleNav, fullLp)
-        page.addView(scopeGroup, fullLp)
+        addPageGroup("改写规则", SubPage.AFFIXES, SubPage.TAIL_PARTICLE, SubPage.FORMAT, SubPage.REPLACEMENTS)
+        addPageGroup("概率与外显", SubPage.PROBABILITY, SubPage.IMAGE_CAPTION)
+        addPageGroup("过滤与会话", SubPage.SESSION_SCOPE, SubPage.FILTERS, SubPage.FLOAT_STYLE)
 
         // 分组 5：调试与系统
         page.addView(SettingsUi.sectionHeader(this, "工具与关于"), fullLp)
@@ -455,31 +393,31 @@ class SettingsActivity : Activity() {
     }
 
     private fun refreshHomeSummaries() {
-        if (!::sumAffixesTv.isInitialized) return
-        sumAffixesTv.text = if (current.affixes.isEmpty()) "未配置" else "${current.affixes.size} 条口癖"
-        sumTailParticleTv.text = when (current.tailParticleMode) {
-            TailParticleMode.SKIP -> getString(R.string.tail_mode_skip)
-            TailParticleMode.REPLACE -> getString(R.string.tail_mode_replace)
-            TailParticleMode.OFF -> getString(R.string.tail_mode_off)
+        for ((page, summary) in homeSummaries) {
+            summary.text = when (page) {
+                SubPage.AFFIXES -> if (current.affixes.isEmpty()) "未配置" else "${current.affixes.size} 条口癖"
+                SubPage.TAIL_PARTICLE -> getString(when (current.tailParticleMode) {
+                    TailParticleMode.SKIP -> R.string.tail_mode_skip
+                    TailParticleMode.REPLACE -> R.string.tail_mode_replace
+                    TailParticleMode.OFF -> R.string.tail_mode_off
+                })
+                SubPage.FORMAT -> if (current.scope == Scope.WHOLE_MESSAGE) "整条统一" else "逐句抽签"
+                SubPage.REPLACEMENTS -> if (current.replacements.isEmpty()) "未配置" else "${current.replacements.size} 条规则"
+                SubPage.PROBABILITY -> if (current.maxLength > 0) "门槛 ${current.maxLength} 字" else "全句长"
+                SubPage.IMAGE_CAPTION -> if (current.imageDescMode != ImageDescMode.OFF) "已开启" else "已关闭"
+                SubPage.SESSION_SCOPE -> when {
+                    current.sessionListEntryCount > 0 -> "共 ${current.sessionListEntryCount} 个会话"
+                    current.singleListMode == ListMode.WHITELIST -> "单聊白名单"
+                    else -> "单聊黑名单"
+                }
+                SubPage.FILTERS -> {
+                    val count = listOf(current.ignoreUrl, current.ignoreEmoji, current.ignoreRandomLike).count { it }
+                    if (current.blockKeywords.isEmpty()) "$count 项保护" else "$count 项保护 · ${current.blockKeywords.size} 屏蔽词"
+                }
+                SubPage.FLOAT_STYLE -> "${current.floatSizeDp}dp · ${(current.floatAlpha * 100).toInt()}%"
+                SubPage.HOME, SubPage.TESTER -> ""
+            }
         }
-        sumFormatTv.text = if (current.scope == Scope.WHOLE_MESSAGE) "整条统一" else "逐句抽签"
-        sumReplacementsTv.text = if (current.replacements.isEmpty()) "未配置" else "${current.replacements.size} 条规则"
-        sumProbabilityTv.text = if (current.maxLength > 0) "门槛 ${current.maxLength} 字" else "全句长"
-        sumImageCaptionTv.text = if (current.imageDescMode != ImageDescMode.OFF) "已开启" else "已关闭"
-
-        val totalSessions = current.singleWhitelist.size + current.singleBlacklist.size +
-            current.groupWhitelist.size + current.groupBlacklist.size
-        sumSessionScopeTv.text = if (totalSessions > 0) "共 $totalSessions 个会话" else {
-            if (current.singleListMode == ListMode.WHITELIST) "单聊白名单" else "单聊黑名单"
-        }
-
-        val protCount = listOf(current.ignoreUrl, current.ignoreEmoji, current.ignoreRandomLike).count { it }
-        sumFiltersTv.text = if (current.blockKeywords.isNotEmpty()) {
-            "$protCount 项保护 · ${current.blockKeywords.size} 屏蔽词"
-        } else {
-            "$protCount 项保护"
-        }
-        sumFloatStyleTv.text = "${current.floatSizeDp}dp · ${(current.floatAlpha * 100).toInt()}%"
     }
 
     private fun updateFloatEnabled(checked: Boolean) {
@@ -595,6 +533,7 @@ class SettingsActivity : Activity() {
             },
         )
         tailParticlesSection.visibility = if (mode == TailParticleMode.OFF) View.GONE else View.VISIBLE
+        if (mode == TailParticleMode.OFF) return
         tailProtectedRightTv.text = "${current.tailProtectedWords.size} 个"
 
         tailParticlesCloud.removeAllViews()
@@ -1688,7 +1627,6 @@ class SettingsActivity : Activity() {
             return
         }
 
-        collectTextFieldsIntoCurrent()
         val engine = KuchiguseEngine
         val previews = engine.previewChunks(raw, current)
         testerOriginal = raw
@@ -1777,83 +1715,101 @@ class SettingsActivity : Activity() {
     }
 
     private fun refreshSessionListCount() {
-        val total = current.singleWhitelist.size + current.singleBlacklist.size +
-            current.groupWhitelist.size + current.groupBlacklist.size
+        val total = current.sessionListEntryCount
         sessionListsCountTv.text = if (total > 0) "$total 个" else "空"
     }
 
-    private fun loadIntoFields() {
+    private fun bindPage(page: SubPage) {
         isBindingUi = true
         try {
-            homeEnableSwitch.isChecked = current.enabled
-            homeFloatSwitch.isChecked = current.floatEnabled
-            subFloatSwitch.isChecked = current.floatEnabled
-
-            selectTailModeCheck(tailModeOrder.indexOf(current.tailParticleMode).coerceAtLeast(0))
-            refreshTailParticleUi()
-
-            selectScopeCheck(if (current.scope == Scope.WHOLE_MESSAGE) 1 else 0)
-            allowPrefixSuffixSwitch.isChecked = current.allowPrefixSuffixTogether
-            affixRepeatPenaltyEdit.setText(formatPercent(current.affixRepeatPenalty))
-            selectPanguCheck(panguOrder.indexOf(current.panguMode).coerceAtLeast(0))
-            affixSpaceLatinSwitch.isChecked = current.affixSpaceLatinLatin
-            affixTailTildeSwitch.isChecked = current.affixTailTilde
-            botChinesePeriodSwitch.isChecked = current.botChinesePeriod
-            lineEndsSentenceSwitch.isChecked = current.lineEndsSentence
-
-            probabilityEdit.setText(current.probabilityExpr)
-            lengthGateEdit.setText(current.maxLength.toString())
-            gradientEdit.setText(current.lengthGradient.toString())
-            lengthCurve.setParams(current.maxLength, current.lengthGradient)
-            lengthAutoAdjustSwitch.isChecked = current.lengthAutoAdjustPool
-            stabilityEdit.setText(if (current.stability > 0) current.stability.toString() else "0")
-            stabilityMinGuaranteedEdit.setText(current.stabilityMinGuaranteed.toString())
-            antithesisSwitch.isChecked = current.antithesisEnabled
-
-            imageDescMasterSwitch.isChecked = current.imageDescMode != ImageDescMode.OFF
-            refreshImageDescUi()
-
-            selectSingleModeCheck(if (current.singleListMode == ListMode.WHITELIST) 1 else 0)
-            selectGroupModeCheck(if (current.groupListMode == ListMode.WHITELIST) 1 else 0)
-            refreshSessionListCount()
-
-            ignoreUrlSwitch.isChecked = current.ignoreUrl
-            ignoreEmojiSwitch.isChecked = current.ignoreEmoji
-            ignoreRandomSwitch.isChecked = current.ignoreRandomLike
-            blockKeywordsEdit.setText(current.blockKeywords.joinToString("\n"))
-
-            floatSizeEdit.setText(current.floatSizeDp.toString())
-            floatAlphaEdit.setText(current.floatAlpha.toString())
-            hideSessionNumberSwitch.isChecked = current.hideSessionNumber
-
-            refreshAffixes()
-            refreshReplacements()
-            refreshHomeSummaries()
+            when (page) {
+                SubPage.HOME -> {
+                    homeEnableSwitch.isChecked = current.enabled
+                    homeFloatSwitch.isChecked = current.floatEnabled
+                    refreshHomeSummaries()
+                }
+                SubPage.AFFIXES -> refreshAffixes()
+                SubPage.TAIL_PARTICLE -> {
+                    selectTailModeCheck(tailModeOrder.indexOf(current.tailParticleMode).coerceAtLeast(0))
+                    refreshTailParticleUi()
+                }
+                SubPage.FORMAT -> {
+                    selectScopeCheck(if (current.scope == Scope.WHOLE_MESSAGE) 1 else 0)
+                    allowPrefixSuffixSwitch.isChecked = current.allowPrefixSuffixTogether
+                    affixRepeatPenaltyEdit.setText(formatPercent(current.affixRepeatPenalty))
+                    selectPanguCheck(panguOrder.indexOf(current.panguMode).coerceAtLeast(0))
+                    affixSpaceLatinSwitch.isChecked = current.affixSpaceLatinLatin
+                    affixTailTildeSwitch.isChecked = current.affixTailTilde
+                    botChinesePeriodSwitch.isChecked = current.botChinesePeriod
+                    lineEndsSentenceSwitch.isChecked = current.lineEndsSentence
+                }
+                SubPage.REPLACEMENTS -> refreshReplacements()
+                SubPage.PROBABILITY -> {
+                    probabilityEdit.setText(current.probabilityExpr)
+                    lengthGateEdit.setText(current.maxLength.toString())
+                    gradientEdit.setText(current.lengthGradient.toString())
+                    lengthAutoAdjustSwitch.isChecked = current.lengthAutoAdjustPool
+                    stabilityEdit.setText(if (current.stability > 0) current.stability.toString() else "0")
+                    stabilityMinGuaranteedEdit.setText(current.stabilityMinGuaranteed.toString())
+                    antithesisSwitch.isChecked = current.antithesisEnabled
+                }
+                SubPage.IMAGE_CAPTION -> {
+                    imageDescMasterSwitch.isChecked = current.imageDescMode != ImageDescMode.OFF
+                    refreshImageDescUi()
+                }
+                SubPage.SESSION_SCOPE -> {
+                    selectSingleModeCheck(if (current.singleListMode == ListMode.WHITELIST) 1 else 0)
+                    selectGroupModeCheck(if (current.groupListMode == ListMode.WHITELIST) 1 else 0)
+                    refreshSessionListCount()
+                }
+                SubPage.FILTERS -> {
+                    ignoreUrlSwitch.isChecked = current.ignoreUrl
+                    ignoreEmojiSwitch.isChecked = current.ignoreEmoji
+                    ignoreRandomSwitch.isChecked = current.ignoreRandomLike
+                    blockKeywordsEdit.setText(current.blockKeywords.joinToString("\n"))
+                }
+                SubPage.FLOAT_STYLE -> {
+                    subFloatSwitch.isChecked = current.floatEnabled
+                    floatSizeEdit.setText(current.floatSizeDp.toString())
+                    floatAlphaEdit.setText(current.floatAlpha.toString())
+                    hideSessionNumberSwitch.isChecked = current.hideSessionNumber
+                }
+                SubPage.TESTER -> Unit
+            }
         } finally {
             isBindingUi = false
         }
     }
 
     private fun collectTextFieldsIntoCurrent() {
-        current = current.copy(
-            probabilityExpr = probabilityEdit.text.toString().trim().ifEmpty { "1" },
-            affixRepeatPenalty = affixRepeatPenaltyEdit.text.toString().trim()
-                .toDoubleOrNull()?.coerceIn(0.0, 99.0) ?: current.affixRepeatPenalty,
-            maxLength = lengthGateEdit.text.toString().trim()
-                .toIntOrNull()?.coerceAtLeast(0) ?: current.maxLength,
-            lengthGradient = gradientEdit.text.toString().trim()
-                .toDoubleOrNull()?.coerceAtLeast(0.0) ?: current.lengthGradient,
-            stability = stabilityEdit.text.toString().trim()
-                .toDoubleOrNull()?.coerceIn(0.0, 1.0) ?: current.stability,
-            stabilityMinGuaranteed = stabilityMinGuaranteedEdit.text.toString().trim()
-                .toIntOrNull()?.coerceAtLeast(0) ?: current.stabilityMinGuaranteed,
-            blockKeywords = blockKeywordsEdit.text.toString()
-                .lines().map { it.trim() }.filter { it.isNotEmpty() },
-            floatSizeDp = floatSizeEdit.text.toString().trim()
-                .toIntOrNull()?.coerceIn(10, 80) ?: current.floatSizeDp,
-            floatAlpha = floatAlphaEdit.text.toString().trim()
-                .toFloatOrNull()?.coerceIn(0.0f, 1.0f) ?: current.floatAlpha,
-        )
+        current = when (activeScreen) {
+            SubPage.FORMAT -> current.copy(
+                affixRepeatPenalty = affixRepeatPenaltyEdit.text.toString().trim()
+                    .toDoubleOrNull()?.coerceIn(0.0, 99.0) ?: current.affixRepeatPenalty,
+            )
+            SubPage.PROBABILITY -> current.copy(
+                probabilityExpr = probabilityEdit.text.toString().trim().ifEmpty { "1" },
+                maxLength = lengthGateEdit.text.toString().trim()
+                    .toIntOrNull()?.coerceAtLeast(0) ?: current.maxLength,
+                lengthGradient = gradientEdit.text.toString().trim()
+                    .toDoubleOrNull()?.coerceAtLeast(0.0) ?: current.lengthGradient,
+                stability = stabilityEdit.text.toString().trim()
+                    .toDoubleOrNull()?.coerceIn(0.0, 1.0) ?: current.stability,
+                stabilityMinGuaranteed = stabilityMinGuaranteedEdit.text.toString().trim()
+                    .toIntOrNull()?.coerceAtLeast(0) ?: current.stabilityMinGuaranteed,
+            )
+            SubPage.FILTERS -> current.copy(
+                blockKeywords = blockKeywordsEdit.text.toString()
+                    .lines().map { it.trim() }.filter { it.isNotEmpty() },
+            )
+            SubPage.FLOAT_STYLE -> current.copy(
+                floatSizeDp = floatSizeEdit.text.toString().trim()
+                    .toIntOrNull()?.coerceIn(10, 80) ?: current.floatSizeDp,
+                floatAlpha = floatAlphaEdit.text.toString().trim()
+                    .toFloatOrNull()?.coerceIn(0.0f, 1.0f) ?: current.floatAlpha,
+            )
+            else -> current
+        }
     }
 
     private fun saveExplicitly() {
@@ -1862,16 +1818,20 @@ class SettingsActivity : Activity() {
     }
 
     private fun persistConfig(showToast: Boolean) {
-        val onDisk = ConfigBridge.read(ConfigBridge.appFile(this))
-        val merged = current.copy(
-            singleWhitelist = onDisk.singleWhitelist,
-            singleBlacklist = onDisk.singleBlacklist,
-            groupWhitelist = onDisk.groupWhitelist,
-            groupBlacklist = onDisk.groupBlacklist,
-        )
-        current = merged
-        val ok = ConfigBridge.writeFromApp(this, merged)
-        if (showToast) {
+        if (!showToast && current == saved) return
+        val disk = ConfigBridge.load(ConfigBridge.appFile(this))
+        val merged = when (disk) {
+            is ConfigBridge.Load.Ok -> current.withSessionListsFrom(disk.cfg)
+            ConfigBridge.Load.Missing -> current.withSessionListsFrom(KuchiguseConfig.DEFAULT)
+            is ConfigBridge.Load.Unreadable -> null
+        }
+        val ok = if (merged != null && ConfigBridge.writeFromApp(this, merged)) {
+            current = merged
+            saved = merged
+            configWarning?.visibility = View.GONE
+            true
+        } else false
+        if (showToast || !ok) {
             Toast.makeText(
                 this,
                 if (ok) R.string.saved_toast else R.string.save_failed_toast,
@@ -1881,10 +1841,15 @@ class SettingsActivity : Activity() {
     }
 
     private fun reloadFromDisk() {
-        val fresh = KuchiguseCore.syncConfigNow(this)
-        current = fresh
-        if (testerActive) cancelTester()
-        loadIntoFields()
+        val fresh = when (val result = ConfigBridge.reloadResult(this)) {
+            is ConfigBridge.Load.Ok -> result.cfg
+            ConfigBridge.Load.Missing -> KuchiguseConfig.DEFAULT
+            is ConfigBridge.Load.Unreadable -> {
+                Toast.makeText(this, R.string.config_unreadable_title, Toast.LENGTH_LONG).show()
+                return
+            }
+        }
+        displaySavedConfig(fresh)
         Toast.makeText(
             this,
             "已重新读取：" + if (fresh.enabled) "启用中" else "已停用",
@@ -1892,17 +1857,24 @@ class SettingsActivity : Activity() {
         ).show()
     }
 
+    private fun displaySavedConfig(cfg: KuchiguseConfig) {
+        current = cfg
+        saved = cfg
+        configWarning?.visibility = View.GONE
+        if (testerActive) cancelTester()
+        screenViews.keys.forEach(::bindPage)
+    }
+
     private fun confirmResetConfig() {
         AlertDialog.Builder(this)
             .setTitle(R.string.reset_config_label)
             .setMessage("确定要删除配置文件并将所有参数、口癖与语气词规则恢复为默认值吗？")
             .setPositiveButton(R.string.ok) { _, _ ->
-                skipSaveOnPause = true
-                ConfigBridge.delete(this)
-                current = KuchiguseConfig()
-                if (testerActive) cancelTester()
-                loadIntoFields()
-                skipSaveOnPause = false
+                if (!ConfigBridge.delete(this)) {
+                    Toast.makeText(this, R.string.save_failed_toast, Toast.LENGTH_LONG).show()
+                    return@setPositiveButton
+                }
+                displaySavedConfig(KuchiguseConfig.DEFAULT)
                 Toast.makeText(this, "已恢复为默认设置", Toast.LENGTH_SHORT).show()
             }
             .setNegativeButton(R.string.cancel, null)

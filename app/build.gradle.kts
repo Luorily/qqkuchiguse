@@ -4,38 +4,15 @@ import java.util.Properties
 fun gitCommitCount(): Int {
     return try {
         val proc = ProcessBuilder("git", "rev-list", "--count", "HEAD")
+            .directory(rootProject.projectDir)
             .redirectErrorStream(true)
             .start()
         val out = proc.inputStream.bufferedReader().readText().trim()
         proc.waitFor()
-        out.toIntOrNull() ?: 0
+        out.toIntOrNull()?.coerceAtLeast(1) ?: 1
     } catch (e: Exception) {
-        0
+        1
     }
-}
-
-// 分支名要塞进 versionName，让人一眼看出这个包是从哪条线构建的。
-// CI 是 detached HEAD，`git rev-parse --abbrev-ref HEAD` 在那里只会返回 "HEAD"，所以优先
-// 用 GitHub 注入的 GITHUB_REF_NAME；拿不到再退回 git，最后兜一个 unknown。
-// 分支名里的 `/` 换成 `-`：versionName 会进 APK 清单，带斜杠不合法。
-fun gitBranch(): String {
-    val fromEnv = System.getenv("GITHUB_REF_NAME")?.trim()
-    val raw = when {
-        !fromEnv.isNullOrEmpty() -> fromEnv
-        else -> try {
-            val proc = ProcessBuilder("git", "rev-parse", "--abbrev-ref", "HEAD")
-                .redirectErrorStream(true)
-                .start()
-            val out = proc.inputStream.bufferedReader().readText().trim()
-            proc.waitFor()
-            out
-        } catch (e: Exception) {
-            ""
-        }
-    }
-    val name = raw.ifEmpty { "unknown" }.removePrefix("refs/heads/")
-    if (name == "HEAD") return "detached"
-    return name.replace(Regex("[^A-Za-z0-9._-]"), "-")
 }
 
 plugins {
@@ -56,7 +33,6 @@ android {
         // LSPosed 模块索引（Xposed-Modules-Repo）会用清单里的 versionCode-versionName
         // 拼出对外的 release tag，形如 100-1.0；任何额外字符都会让它建不出 tag，
         // 表现为 release 被 bot 反复打成 draft。
-        // 想追溯构建来源，gitBranch() / gitCommitCount() 保留在下面供 BuildConfig 调试用。
         // About 面板会把 versionName 和 versionCode 一起显示出来。
         versionName = "1.1.2"
     }
@@ -68,12 +44,7 @@ android {
         buildConfig = true
     }
 
-    // 两个风味各自产出独立 APK，共用全部源码，差异只在 minSdk：
-    //  - legacy：minSdk 23，兼容 Android 7 的老机型
-    //  - modern：minSdk 26，面向 Android 8+ 新机型
-    //
-    // 两者入口都是 assets/xposed_init 声明的经典 Xposed 入口类，模块 API 依赖
-    // 只在编译期提供，运行时由框架注入，不打进 APK。
+    // 两个 APK 共用 main。legacy 使用经典 Xposed API 82 入口，modern 使用 libxposed API 101 入口。
     flavorDimensions += "variant"
     productFlavors {
         // 不加 versionNameSuffix：清单里的 versionName 会原样进 LSPosed 索引拼出的

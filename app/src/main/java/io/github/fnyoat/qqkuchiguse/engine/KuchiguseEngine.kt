@@ -117,7 +117,6 @@ object KuchiguseEngine {
         val items = pool.map { AffixItem(AffixKind.SUFFIX, it, 100) }
         val plan = ChunkPlan(
             raw = gateText,
-            text = gateText.trim(),
             forced = false,
             ignored = false,
             dots = 0.0,
@@ -127,7 +126,7 @@ object KuchiguseEngine {
         val plans = listOf(plan)
         finishPlans(plans, cfg, poolProbability(cfg, plans, gateText))
         if (!shouldProcess(plan)) return null
-        val picked = pickForMessage(items, cfg, null)?.first?.text?.takeIf { it.isNotEmpty() } ?: return null
+        val picked = pickAffix(items, cfg.affixRepeatPenalty)?.text ?: return null
         // 抽中的那句自己命中屏蔽词就不用了，退回 QQ 那句，而不是把屏蔽词发出去。
         return if (hitsBlockKeyword(picked, cfg)) null else picked
     }
@@ -192,7 +191,7 @@ object KuchiguseEngine {
 
     /**
      * 抽一个口癖，闸门跟发送时是同一套：概率池 → 保底名额 → 掷骰子 → 记账
-     * （[poolProbability] / [finishPlans] / [shouldProcess] / [pickForMessage]）。
+     * （[poolProbability] / [finishPlans] / [shouldProcess] / [pickAffix]）。
      * 少了的只有替换、补句号、对仗、截长度那几步 —— 它们对一行描述没有意义。
      *
      * 刻意**不**走 [isIgnorable]：那一套是给正文用的「整句只是个链接就别碰」，而这里算的是
@@ -204,7 +203,6 @@ object KuchiguseEngine {
         val text = base.trim()
         val plan = ChunkPlan(
             raw = base,
-            text = text,
             forced = false,
             ignored = false,
             dots = 0.0,
@@ -214,7 +212,7 @@ object KuchiguseEngine {
         val plans = listOf(plan)
         finishPlans(plans, cfg, poolProbability(cfg, plans, base))
         if (!shouldProcess(plan)) return null
-        return pickForMessage(items, cfg, null)?.first?.takeIf { it.text.isNotEmpty() }
+        return pickAffix(items, cfg.affixRepeatPenalty)?.takeIf { it.text.isNotEmpty() }
     }
 
     /**
@@ -239,11 +237,8 @@ object KuchiguseEngine {
         // 补句号和口癖抽签是两件独立的事，先补句号，后面口癖照常贴在这个基础上。
         // 抽签没中、或者压根没配口癖时，也不能把句号还回去。
         val withPeriod = if (cfg.botChinesePeriod) addChinesePeriod(trimmed, cfg) else trimmed
-        val periodOnly = if (withPeriod != trimmed) withPeriod else null
-
-        // 一个口癖都没配的话，下面的分句、分类、算概率全是白做：不管闸门怎么掷，最后
-        // 返回的都是 periodOnly，没补过句号就是原文。所以这个检查必须排在闸门之前。
-        val affixList = cfg.affixes.takeIf { it.isNotEmpty() } ?: return periodOnly ?: trimmed
+        val affixList = cfg.affixes
+        if (affixList.isEmpty()) return withPeriod
         pruneAffixMisses(affixList)
 
         // Gate 1: 总概率池。强制对仗的句子绕过此门
@@ -252,51 +247,23 @@ object KuchiguseEngine {
         var hasForcedCouplet = false
         for (i in plans.indices) if (plans[i].forced) { hasForcedCouplet = true; break }
         val poolProb = poolProbability(cfg, plans, trimmed, hasForcedCouplet)
-        val dotted = finishPlans(plans, cfg, poolProb)
-
-        if (!hasForcedCouplet) {
-            if (Random.nextDouble() >= poolProb) return periodOnly ?: trimmed
-        }
+        if (!hasForcedCouplet && Random.nextDouble() >= poolProb) return withPeriod
 
         // 补过句号的话句读边界可能变，得以新文本重新分句、重新分类；没补（默认配置）就
-        // 沿用上面那份，chunk 列表逐项相等。两条路给 applyPerSentence 的东西是一样的。
+        // 沿用上面那份。只给最终使用的分句分配保底名额。
         val finalPlans = if (withPeriod === trimmed) {
-            dotted
+            plans
         } else {
-            finishPlans(classifyChunks(splitSentences(withPeriod), cfg), cfg, poolProb)
+            classifyChunks(splitSentences(withPeriod), cfg)
         }
-
-        val result = when (cfg.scope) {
-            Scope.PER_SENTENCE -> applyPerSentence(affixList, cfg, finalPlans, drawPerSentence = true)
-            Scope.WHOLE_MESSAGE -> applyPerSentence(affixList, cfg, finalPlans, drawPerSentence = false)
+        finishPlans(finalPlans, cfg, poolProb)
+        return buildString(withPeriod.length) {
+            rewritePlans(finalPlans, cfg, { kind -> pickAffix(affixList, cfg.affixRepeatPenalty, kind) }) { _, _, result ->
+                append(result)
+            }
         }
-        return result ?: periodOnly ?: trimmed
     }
 
-    /**
-     * 挑一个 affix，并按 [KuchiguseConfig.allowPrefixSuffixTogether] 决定是否锁定类型。返回值第二项
-     * 是本次锁定的类型：关闭时整段消息共用第一次抽到的类型（老约束「前后缀不同时出现」仍成立），
-     * 打开则不锁定。null 表示尚未锁定。
-     */
-    private fun pickForMessage(
-        items: List<AffixItem>,
-        cfg: KuchiguseConfig,
-        lockedKind: AffixKind?,
-    ): Pair<AffixItem, AffixKind?>? {
-        // 类型锁定时把 onlyKind 传下去让抽取自己筛，而不是先 `filter` 出一个新列表：这一句
-        // 每句都调，原写法每句新建一个 ArrayList 外加它的迭代器。空集兜底（该类型一个都没有就
-        // 退回全部候选）要真知道有没有匹配的，扫一遍比建列表便宜且不分配。
-        val onlyKind = if (cfg.allowPrefixSuffixTogether || lockedKind == null) {
-            null
-        } else if (hasKind(items, lockedKind)) {
-            lockedKind
-        } else {
-            null
-        }
-        val picked = pickAffix(items, cfg.affixRepeatPenalty, onlyKind) ?: return null
-        val nextLocked = if (cfg.allowPrefixSuffixTogether) null else (lockedKind ?: picked.kind)
-        return picked to nextLocked
-    }
 
     /** 有没有这个类型的口癖。走下标遍历，`any {}` 对 List 也会取迭代器。 */
     private fun hasKind(items: List<AffixItem>, kind: AffixKind): Boolean {
@@ -329,7 +296,6 @@ object KuchiguseEngine {
     /** 一个 chunk 的全部排版结论。[dots] 可变，好让 [finishPlans] 就地填概率。 */
     private class ChunkPlan(
         val raw: String,
-        val text: String,
         val forced: Boolean,
         val ignored: Boolean,
         var dots: Double = 0.0,
@@ -354,7 +320,6 @@ object KuchiguseEngine {
             plans.add(
                 ChunkPlan(
                     raw = raw,
-                    text = text,
                     forced = forced && !blockedByParticle,
                     ignored = ignored,
                     dots = 0.0,
@@ -377,34 +342,41 @@ object KuchiguseEngine {
         poolProb: Double,
     ): List<ChunkPlan> {
         var operableCount = 0
-        for (p in plans) if (p.operable) operableCount++
-        if (operableCount == 0) {
-            for (p in plans) p.dots = if (p.forced) 1.0 else 0.0
-            return plans
+        var eligible = 0
+        var best: ChunkPlan? = null
+        for (p in plans) {
+            p.dots = when {
+                p.forced -> 1.0
+                p.operable -> poolProb * p.lenProb
+                else -> 0.0
+            }
+            if (!p.operable) continue
+            operableCount++
+            if (p.lenProb == 1.0) eligible++
+            if (best == null || p.lenProb > best.lenProb) best = p
         }
+        if (best == null) return plans
 
         // 稳定性 = stability × 可操作句数 + minGuaranteed。stability <= 0 表示关掉，只留保底数。
         val expectedOps = poolProb * operableCount
         val stability = if (cfg.stability.isFinite() && cfg.stability > 0) cfg.stability else 0.0
         // 保底按「够长」的句子数封顶：长度概率打满（字数 >= maxLength）才配拿保底。一条都够不着时
         // 留 1 个，保证消息不会被整条跳过——否则 maxLength=10 时 6 个字的中文短句也会保底。
-        var eligible = 0
-        for (p in plans) if (p.operable && p.lenProb >= 1.0) eligible++
         val guaranteeCap = maxOf(eligible, 1)
-        val guaranteedCount = ((expectedOps * stability).roundToInt() + cfg.stabilityMinGuaranteed)
-            .coerceAtMost(operableCount)
-            .coerceAtMost(guaranteeCap)
-
-        for (p in plans) {
-            p.dots = if (p.forced) 1.0 else if (p.operable) poolProb * p.lenProb else 0.0
+        var remaining = ((expectedOps * stability).roundToInt().toLong() + cfg.stabilityMinGuaranteed)
+            .coerceAtMost(guaranteeCap.toLong()).toInt()
+        if (remaining <= 0) return plans
+        if (eligible == 0) {
+            best.dots = 1.0
+            return plans
         }
-        if (guaranteedCount <= 0) return plans
-        // 保底名额按长度概率从高到低给，只把 dots 提成 1.0。**按下标排，不按 raw 排**：
-        // 用 raw 建集合会把内容相同的重复 chunk 一次性全标上，可能超过名额数。
-        val order = ArrayList<Int>(operableCount)
-        for (i in plans.indices) if (plans[i].operable) order.add(i)
-        order.sortByDescending { plans[it].lenProb }
-        for (k in 0 until guaranteedCount) plans[order[k]].dots = 1.0
+        // 名额至多等于满概率句数，按原文顺序分给这些句子即可，同概率时先出现的优先。
+        for (p in plans) {
+            if (p.operable && p.lenProb == 1.0) {
+                p.dots = 1.0
+                if (--remaining == 0) break
+            }
+        }
         return plans
     }
 
@@ -414,62 +386,31 @@ object KuchiguseEngine {
         return plan.dots > 0 && Random.nextDouble() < plan.dots
     }
 
-    /**
-     * 逐句贴口癖。[drawPerSentence] 决定「在哪抽」：true 每句各抽一次，false 整条抽一次。两种都是
-     * 逐句贴，区别只在抽签次数。句身由 [plans] 带入，不要在这里重切。
-     */
-    private fun applyPerSentence(
-        items: List<AffixItem>,
-        cfg: KuchiguseConfig,
+    /** 发送和预览共用抽签范围、类型锁定和句尾波浪号规则。只有发送端的 pick 会更新计数。 */
+    private inline fun rewritePlans(
         plans: List<ChunkPlan>,
-        drawPerSentence: Boolean,
-    ): String {
-        val sb = StringBuilder()
-        // 类型锁定：默认整段消息只用一种（沿用「前后缀不同时出现」），每句更新一次。
-        var lockedKind: AffixKind? = null
+        cfg: KuchiguseConfig,
+        pick: (AffixKind?) -> AffixItem?,
+        emit: (ChunkPlan, AffixItem?, String) -> Unit,
+    ) {
+        val tildeAt = if (tailTildeEnabled(cfg)) plans.indexOfLast { it.operable } else -1
         var shared: AffixItem? = null
-        // 波浪号挂在**最后一句能贴口癖的话**后面：从后往前找第一个 operable chunk。消息以空行收尾
-        // 时 plans.last 不可操作，挂上去就跑到换行另一边了。找不到就整条不加。
-        var tildeAt = -1
-        for (i in plans.indices.reversed()) {
-            if (plans[i].operable) { tildeAt = i; break }
-        }
-        val tilde = tildeAt >= 0 && tailTildeEnabled(cfg)
+        var lockedKind: AffixKind? = null
         for (i in plans.indices) {
             val plan = plans[i]
-            // 切出来的每一句都带着自己的分隔符（换行、句读），句身之外的前后空白必须
-            // 原样接回去。尾部漏掉的话多行消息会被粘成一行，口癖也贴到了换行的另一边。
-            val rawSentence = plan.raw
             if (!shouldProcess(plan)) {
-                sb.append(rawSentence)
+                emit(plan, null, plan.raw)
                 continue
             }
-            val affix = if (drawPerSentence) {
-                // 每一句单独抽签。
-                val drawn = pickForMessage(items, cfg, lockedKind)
-                if (drawn == null || drawn.first.text.isEmpty()) {
-                    sb.append(rawSentence)
-                    continue
-                }
-                lockedKind = drawn.second
-                drawn.first
-            } else {
-                val existing = shared
-                if (existing != null) {
-                    existing
-                } else {
-                    val drawn = pickForMessage(items, cfg, null)
-                    if (drawn == null || drawn.first.text.isEmpty()) {
-                        sb.append(rawSentence)
-                        continue
-                    }
-                    shared = drawn.first
-                    drawn.first
-                }
+            val affix = shared ?: pick(lockedKind)
+            if (affix == null || affix.text.isEmpty()) {
+                emit(plan, null, plan.raw)
+                continue
             }
-            sb.append(rewriteSentence(rawSentence, affix, cfg, tailTilde = tilde && i == tildeAt))
+            if (cfg.scope == Scope.WHOLE_MESSAGE) shared = affix
+            else if (!cfg.allowPrefixSuffixTogether) lockedKind = affix.kind
+            emit(plan, affix, rewriteSentence(plan.raw, affix, cfg, tailTilde = i == tildeAt))
         }
-        return sb.toString()
     }
 
     private fun isPunctPlaceholder(s: String): Boolean {
@@ -501,20 +442,13 @@ object KuchiguseEngine {
         c == '\n' || c == '\r' || c == '\u0085' || c == '\u2028' || c == '\u2029'
 
     /** 末尾那一个行终止符有多长（0/1/2），没有就是 0。`\r\n` 算两个，且只认这个顺序。 */
-    private fun finalTerminatorLen(s: String): Int {
-        val n = s.length
+    private fun finalTerminatorLen(s: String, n: Int): Int {
         if (n >= 2 && s[n - 2] == '\r' && s[n - 1] == '\n') return 2
         if (n > 0 && isLineTerminator(s[n - 1])) return 1
         return 0
     }
 
-    /**
-     * `[punct]+[ \t]*` 能不能正好收在 [anchor]，能就返回起点，不能返回 -1。
-     *
-     * 两个字符集不相交，所以 [anchor] 往前扫出来的那段只能是「一串标点 + 一串空白/制表符」，
-     * 顺序由正则定死了，反过来不成立（`"。 "` 不匹配，因为标点必须在空白前面）。开头是空的就
-     * 说明没有标点，正则的 `+` 要求至少一个。
-     */
+    /** 向前跳过空格和制表符，返回其前标点串的起点。没有标点时返回 -1。 */
     private fun punctRunEndingAt(s: String, anchor: Int): Int {
         var i = anchor
         while (i > 0 && isSpaceOrTab(s[i - 1])) i--
@@ -523,31 +457,11 @@ object KuchiguseEngine {
         return if (j == i) -1 else j
     }
 
-    /**
-     * 句尾那段标点（连带其后的空白/制表符），一个都没有就是空串。等价于
-     * `[。！？…，（）.．]+[ \t]*$` 在 s 上的首个匹配。
-     *
-     * 原来这里直接跑正则，而它没有字面前缀，每个字符位置都要试一遍，还每次 new 一个 Matcher。
-     * 句子级的热点（每句都要调一次），中文消息几乎句句带标点，命中率还高。
-     *
-     * `$` 的坑在 [finalTerminatorLen]：它不止锚在文本末尾，还锚在**最后一个行终止符之前**，
-     * 而那个终止符最多只有一个。所以候选锚点只有两个 —— 末尾、以及末尾减去终止符长度；
-     * 先试末尾（更靠右的锚点，匹配起点也更靠右，但文本末尾合法时 `$` 一定认它）。
-     * 混合终止符（`"\n\r"`）不是 `\r\n`，只按单个算，因此不匹配。
-     *
-     * 逐字符 + 2/3 字组合 + 80 万随机串与原正则比对，全部一致。
-     */
-    private fun trailingPunctFast(s: String): String {
-        val len = s.length
-        val atEnd = punctRunEndingAt(s, len)
-        if (atEnd >= 0) return s.substring(atEnd, len)
-        val term = finalTerminatorLen(s)
-        if (term > 0) {
-            val anchor = len - term
-            val beforeTerm = punctRunEndingAt(s, anchor)
-            if (beforeTerm >= 0) return s.substring(beforeTerm, anchor)
-        }
-        return ""
+    /** 末尾标点可带空格和制表符，也可紧靠最后一个行终止符。返回值不含行终止符。 */
+    fun trailingPunct(s: String): String {
+        val anchor = s.length - finalTerminatorLen(s, s.length)
+        val start = punctRunEndingAt(s, anchor)
+        return if (start >= 0) s.substring(start, anchor) else ""
     }
 
     /**
@@ -706,14 +620,14 @@ object KuchiguseEngine {
      */
     private fun rewriteSentence(
         raw: String,
-        affix: AffixItem?,
+        affix: AffixItem,
         cfg: KuchiguseConfig,
         tailTilde: Boolean = false,
     ): String {
         val bodyStart = raw.indexOfFirst { !it.isWhitespace() }
         val bodyEnd = raw.indexOfLast { !it.isWhitespace() } + 1
         if (bodyStart < 0 || bodyEnd <= bodyStart) return raw
-        if (affix == null) return raw
+        if (bodyStart == 0 && bodyEnd == raw.length) return transformSentence(raw, affix, cfg, tailTilde)
         val body = raw.substring(bodyStart, bodyEnd)
         return raw.substring(0, bodyStart) + transformSentence(body, affix, cfg, tailTilde) + raw.substring(bodyEnd)
     }
@@ -781,21 +695,19 @@ object KuchiguseEngine {
      * 确保无论是「呢？😂」还是「呢😂？」都能准确剥到「呢」字上，后缀口癖也始终落在标点与表情之前。
      */
     fun stripTrailingDecor(s: String): Pair<String, String> {
-        var cur = s
-        while (cur.isNotEmpty()) {
-            val punct = trailingPunctFast(cur)
-            if (punct.isNotEmpty()) {
-                cur = cur.substring(0, cur.length - punct.length)
-                continue
+        var end = s.length
+        while (end > 0) {
+            val anchor = end - finalTerminatorLen(s, end)
+            val punctStart = punctRunEndingAt(s, anchor)
+            if (punctStart >= 0) {
+                end = punctStart
+            } else {
+                val emojiStart = trailingEmojiStart(s, end)
+                if (emojiStart == end) break
+                end = emojiStart
             }
-            val emoji = trailingEmojiRun(cur)
-            if (emoji.isNotEmpty()) {
-                cur = cur.substring(0, cur.length - emoji.length)
-                continue
-            }
-            break
         }
-        return cur to s.substring(cur.length)
+        return s.substring(0, end) to s.substring(end)
     }
 
     /** 句末语气词匹配结果：[stem] 为去掉句末语气词后的句干，[particleSpan] 为被剥离的语气词片段。 */
@@ -858,17 +770,16 @@ object KuchiguseEngine {
         }
     }
 
-    fun trailingEmojiRun(text: String): String {
-        var end = text.length
+    fun trailingEmojiRun(text: String): String = text.substring(trailingEmojiStart(text, text.length))
+
+    private fun trailingEmojiStart(text: String, endExclusive: Int): Int {
+        var end = endExclusive
         while (end > 0) {
-            val ch = text[end - 1]
-            val cp = if (Character.isLowSurrogate(ch) && end >= 2 && Character.isHighSurrogate(text[end - 2])) {
-                Character.toCodePoint(text[end - 2], ch)
-            } else ch.code
+            val cp = text.codePointBefore(end)
             if (!isEmojiCodePoint(cp)) break
             end -= Character.charCount(cp)
         }
-        return text.substring(end)
+        return end
     }
 
     private fun emojiRunEnd(text: String, start: Int): Int {
@@ -902,9 +813,6 @@ object KuchiguseEngine {
         for (r in cfg.replacements) if (r.from.isNotEmpty()) s = s.replace(r.from, r.to)
         return s
     }
-
-    /** 句尾标点串（供设置页实时检测器定位概率标记位置） */
-    fun trailingPunct(s: String): String = trailingPunctFast(s)
 
     /**
      * 分句。边界：。！？…，全角括号、连续点号（≥2）、emoji 串后有文字。emoji 留在左侧，使后缀落在
@@ -976,8 +884,6 @@ object KuchiguseEngine {
     /** 每个 affix 连续没被选中的次数。key 是 kind+text，配置里删掉的残留计数会在下次抽取时清掉。 */
     private val affixMisses = java.util.concurrent.ConcurrentHashMap<String, Int>()
 
-    private fun affixKey(a: AffixItem): String = "${a.kind}:${a.text}"
-
     /** 上一次真正抽中的那条，[pickAffix] 记账时写。[pickWeighted] 只读它，不遍历 affixMisses。 */
     @Volatile
     private var lastPicked: String? = null
@@ -991,7 +897,7 @@ object KuchiguseEngine {
      * 只有一个 affix、或降权到 0 时也挑得出东西。
      *
      * [onlyKind] 非空时只在该类型里挑，权重置 0 的条目等价于不在候选集里（抽签循环减到负数就
-     * 返回，所以永远选不到它们）。这样 [pickForMessage] 就不必每句先 `filter` 出一个新列表。
+     * 返回，所以永远选不到它们）。
      */
     fun pickWeighted(
         items: List<AffixItem>,
@@ -999,17 +905,17 @@ object KuchiguseEngine {
         onlyKind: AffixKind? = null,
     ): AffixItem? {
         if (items.isEmpty()) return null
+        if (items.size == 1) return items[0].takeIf { onlyKind == null || it.kind == onlyKind }
         val penalty = (repeatPenaltyPercent / 100.0).coerceIn(0.0, 0.99)
         val last = lastPicked
         var lastMatch: AffixItem? = null
-        // key 每条只拼一次：以前 misses 查表和跟 last 比各拼一次，一轮下来翻倍。
         val weights = IntArray(items.size) { i ->
             val a = items[i]
             if (onlyKind != null && a.kind != onlyKind) {
                 0
             } else {
                 lastMatch = a
-                val key = affixKey(a)
+                val key = a.streakKey
                 val base = a.weight.coerceAtLeast(1).toDouble()
                 val misses = (affixMisses[key] ?: 0).coerceAtLeast(0)
                 var factor = if (misses >= AFFIX_STARVE_THRESHOLD) {
@@ -1021,9 +927,9 @@ object KuchiguseEngine {
                 (base * factor).toInt().coerceAtLeast(1)
             }
         }
-        val total = weights.sum()
-        if (total <= 0) return null
-        var r = Random.nextInt(total)
+        val total = weights.sumOf { it.toLong() }
+        if (total == 0L) return null
+        var r = Random.nextLong(total)
         for (i in items.indices) {
             r -= weights[i]
             if (r < 0) return items[i]
@@ -1046,16 +952,14 @@ object KuchiguseEngine {
         onlyKind: AffixKind? = null,
     ): AffixItem? {
         val picked = pickWeighted(items, repeatPenaltyPercent, onlyKind) ?: return null
-        val key = affixKey(picked)
-        // 只给抽中的那一条建 key，其余直接拿它跟 picked 比 kind/text，省掉每条一次字符串拼接。
-        // 走下标而不是 `for (a in items)`，后者每轮分配一个迭代器。
+        val key = picked.streakKey
         for (i in items.indices) {
             val a = items[i]
             if (onlyKind != null && a.kind != onlyKind) continue
-            if (a === picked || (a.kind == picked.kind && a.text == picked.text)) {
+            if (a.streakKey == key) {
                 affixMisses[key] = 0
             } else {
-                val k = affixKey(a)
+                val k = a.streakKey
                 affixMisses[k] = (affixMisses[k] ?: 0) + 1
             }
         }
@@ -1066,7 +970,8 @@ object KuchiguseEngine {
     /** 丢弃已从配置里删掉的 affix 的计数。只在拿到完整列表时调用。 */
     private fun pruneAffixMisses(items: List<AffixItem>) {
         if (affixMisses.isEmpty()) return
-        affixMisses.keys.retainAll(items.mapTo(mutableSetOf()) { affixKey(it) })
+        if (items.size == 1 && affixMisses.size == 1 && affixMisses.containsKey(items[0].streakKey)) return
+        affixMisses.keys.retainAll(items.mapTo(mutableSetOf()) { it.streakKey })
     }
 
     /** 配置里增删 affix 后调用，避免旧计数影响新配置。 */
@@ -1454,10 +1359,7 @@ object KuchiguseEngine {
         val affix: AffixItem? = null,
     )
 
-    /**
-     * 设置页实时检测器用。必须与 [process] 逐字一致——两条是独立实现，漂移一次就会被检测器指到错误
-     * 位置。改 [process] 侧的排版逻辑必须同步改这里。
-     */
+    /** 设置页逐句预览。抽取只读取发送历史，保底和排版与发送端共用。 */
     fun previewChunks(text: String, cfg: KuchiguseConfig): List<ChunkPreview> {
         if (!cfg.enabled) {
             return splitSentences(text).map { ChunkPreview(it, 0.0, false, false, false, it) }
@@ -1475,50 +1377,20 @@ object KuchiguseEngine {
         }
         val affixList = cfg.affixes.takeIf { it.isNotEmpty() }
             ?: return rawChunks.map { ChunkPreview(it, 0.0, false, false, false, it) }
-        // 整条模式整段共用一个口癖，这里先抽好；逐句模式留到每句各抽。
-        val sharedAffix = if (cfg.scope == Scope.WHOLE_MESSAGE) {
-            pickWeighted(affixList, cfg.affixRepeatPenalty)
-                ?.takeIf { it.text.isNotEmpty() }
-                ?: return rawChunks.map { ChunkPreview(it, 0.0, false, false, false, it) }
-        } else {
-            null
-        }
         val classified = classifyChunks(rawChunks, cfg)
         val hasForcedCouplet = classified.any { it.forced }
         val poolProb = poolProbability(cfg, classified, trimmed, hasForcedCouplet)
-        // pickWeighted 只读计数、不记账，反复点测试不会污染下一次真实发送。
-        fun pickPreview(hit: Boolean): AffixItem? = when {
-            !hit -> null
-            cfg.scope == Scope.PER_SENTENCE ->
-                pickWeighted(affixList, cfg.affixRepeatPenalty)?.takeIf { it.text.isNotEmpty() }
-            else -> sharedAffix
-        }
-        // 句尾波浪号挂在最后一句能贴口癖的那句后面，规则和 applyPerSentence 完全一致 ——
-        // 预览必须和实际发出去的一模一样，否则设置页那个实时检测器会指着错误的位置。
-        var tildeAt = -1
-        for (i in classified.indices.reversed()) {
-            if (classified[i].operable) { tildeAt = i; break }
-        }
-        val tilde = tildeAt >= 0 && tailTildeEnabled(cfg)
-
-        if ((poolProb > 0 && Random.nextDouble() >= poolProb) && !hasForcedCouplet) {
-            return classified.mapIndexed { i, plan ->
-                val forced = plan.forced
-                val hit = forced
-                val affix = pickPreview(hit)
-                val result = rewriteSentence(plan.raw, affix, cfg, tailTilde = tilde && i == tildeAt)
-                val effectiveHit = hit && result != plan.raw
-                ChunkPreview(plan.raw, if (forced) 1.0 else if (plan.ignored) 0.0 else poolProb, forced, plan.ignored, effectiveHit, result, if (effectiveHit) affix else null)
+        if (!hasForcedCouplet && Random.nextDouble() >= poolProb) {
+            return classified.map { plan ->
+                ChunkPreview(plan.raw, if (plan.ignored) 0.0 else poolProb, false, plan.ignored, false, plan.raw)
             }
         }
-        return finishPlans(classified, cfg, poolProb).mapIndexed { i, plan ->
-            // 这里用 plan.dots 就够，它在 finishPlans 里已经是 `poolProb × lengthProbability`。
-            val prob = if (plan.forced) 1.0 else plan.dots
-            val hit = shouldProcess(plan)
-            val affix = pickPreview(hit)
-            val result = rewriteSentence(plan.raw, affix, cfg, tailTilde = tilde && i == tildeAt)
-            val effectiveHit = hit && result != plan.raw
-            ChunkPreview(plan.raw, prob, plan.forced, plan.ignored, effectiveHit, result, if (effectiveHit) affix else null)
+        finishPlans(classified, cfg, poolProb)
+        return buildList(classified.size) {
+            rewritePlans(classified, cfg, { kind -> pickWeighted(affixList, cfg.affixRepeatPenalty, kind) }) { plan, affix, result ->
+                val hit = result != plan.raw
+                add(ChunkPreview(plan.raw, plan.dots, plan.forced, plan.ignored, hit, result, if (hit) affix else null))
+            }
         }
     }
 

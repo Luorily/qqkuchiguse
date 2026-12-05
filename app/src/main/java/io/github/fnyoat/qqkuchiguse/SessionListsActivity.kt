@@ -41,7 +41,7 @@ class SessionListsActivity : Activity() {
     private lateinit var listGroupCard: LinearLayout
     private lateinit var footerNoteTv: TextView
     private lateinit var clearBtn: View
-    private var current: KuchiguseConfig = KuchiguseConfig()
+    private lateinit var current: KuchiguseConfig
     private var selected: ListId = ListId(false, ListMode.BLACKLIST)
 
     private fun dp(v: Int): Int = SettingsUi.dp(this, v)
@@ -51,17 +51,19 @@ class SessionListsActivity : Activity() {
         setTheme(R.style.Theme_Kuchiguse)
         super.onCreate(savedInstanceState)
         title = getString(R.string.session_lists_title)
-        current = (ConfigBridge.load(ConfigBridge.appFile(this)) as? ConfigBridge.Load.Ok)?.cfg
-            ?: KuchiguseConfig()
-        selected = ListId(false, current.singleListMode)
         setContentView(buildUi())
     }
 
     override fun onResume() {
         super.onResume()
-        current = (ConfigBridge.load(ConfigBridge.appFile(this)) as? ConfigBridge.Load.Ok)?.cfg
-            ?: KuchiguseConfig()
-        if (this::nav.isInitialized) refresh()
+        val latest = ConfigBridge.read(ConfigBridge.appFile(this))
+        if (::current.isInitialized) {
+            if (current == latest) return
+        } else {
+            selected = ListId(false, latest.singleListMode)
+        }
+        current = latest
+        refresh()
     }
 
     private fun buildUi(): View {
@@ -94,7 +96,7 @@ class SessionListsActivity : Activity() {
 
         clearBtn = SettingsUi.actionButton(this, getString(R.string.session_list_clear_all), filled = false, danger = true) {
             val id = selected
-            val count = current.sessionsIn(id.isGroup, id.mode).size
+            val count = current.listIn(id.isGroup, id.mode).size
             if (count == 0) return@actionButton
             AlertDialog.Builder(this@SessionListsActivity)
                 .setMessage(getString(R.string.session_list_clear_all_confirm, count))
@@ -104,7 +106,6 @@ class SessionListsActivity : Activity() {
         }
         root.addView(clearBtn, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(12) })
 
-        refresh()
         val scroll = ScrollView(this).apply {
             isFillViewport = true
             addView(root, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))

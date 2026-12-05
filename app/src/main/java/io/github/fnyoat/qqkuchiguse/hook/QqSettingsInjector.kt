@@ -30,7 +30,6 @@ import io.github.fnyoat.qqkuchiguse.config.ConfigBridge
 import io.github.fnyoat.qqkuchiguse.ui.QqKuchiguseIconDrawable
 import io.github.fnyoat.qqkuchiguse.ui.QuiChevronDrawable
 import java.lang.ref.WeakReference
-import java.lang.reflect.Constructor
 import java.lang.reflect.Field
 import java.lang.reflect.Member
 import java.lang.reflect.Method
@@ -994,46 +993,6 @@ object QqSettingsInjector {
                 setFirstCharSequenceField(sub, status)
             }
         }
-    }
-
-    private fun instantiateProcessor(
-        procCls: Class<*>,
-        ctx: Context,
-        iconRes: Int,
-        subtitle: String,
-    ): Any? {
-        for (ctor: Constructor<*> in procCls.declaredConstructors) {
-            val p = ctor.parameterTypes
-            ctor.isAccessible = true
-            val instance = runCatching {
-                when {
-                    p.size == 5 &&
-                        Context::class.java.isAssignableFrom(p[0]) &&
-                        p[1] == Int::class.javaPrimitiveType &&
-                        CharSequence::class.java.isAssignableFrom(p[2]) &&
-                        p[3] == Int::class.javaPrimitiveType &&
-                        CharSequence::class.java.isAssignableFrom(p[4]) ->
-                        ctor.newInstance(ctx, ENTRY_ID, ENTRY_TITLE, iconRes, subtitle)
-
-                    p.size == 4 &&
-                        Context::class.java.isAssignableFrom(p[0]) &&
-                        p[1] == Int::class.javaPrimitiveType &&
-                        CharSequence::class.java.isAssignableFrom(p[2]) &&
-                        p[3] == Int::class.javaPrimitiveType ->
-                        ctor.newInstance(ctx, ENTRY_ID, ENTRY_TITLE, iconRes)
-
-                    p.size == 3 &&
-                        Context::class.java.isAssignableFrom(p[0]) &&
-                        CharSequence::class.java.isAssignableFrom(p[1]) &&
-                        p[2] == Int::class.javaPrimitiveType ->
-                        ctor.newInstance(ctx, ENTRY_TITLE, iconRes)
-
-                    else -> null
-                }
-            }.getOrNull()
-            if (instance != null) return instance
-        }
-        return null
     }
 
     private fun bindClickHandlers(

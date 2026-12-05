@@ -24,7 +24,7 @@ object SessionKeys {
      */
     @Synchronized
     fun effective(cfg: KuchiguseConfig): KuchiguseConfig {
-        if (!hasLegacyEntries(cfg)) return cfg
+        if (!cfg.hasAnyList()) return cfg
         val generation = UinLookup.generation.get()
         if (cfg === lastIn && generation == lastGeneration) return lastOut!!
         val migrated = migrate(cfg)
@@ -33,10 +33,6 @@ object SessionKeys {
         lastOut = migrated
         return migrated
     }
-
-    private fun hasLegacyEntries(cfg: KuchiguseConfig): Boolean =
-        hasLegacy(cfg.singleWhitelist) || hasLegacy(cfg.singleBlacklist) ||
-            hasLegacy(cfg.groupWhitelist) || hasLegacy(cfg.groupBlacklist)
 
     private fun hasLegacy(entries: Set<String>): Boolean = entries.any { it.startsWith(UID_PREFIX) }
 

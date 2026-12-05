@@ -14,7 +14,6 @@ import android.util.AttributeSet
 import android.view.View
 import io.github.fnyoat.qqkuchiguse.config.KuchiguseConfig
 import io.github.fnyoat.qqkuchiguse.ui.SettingsUi
-import kotlin.math.roundToInt
 
 /**
  * Small chart for the sentence-length probability gate. X axis = sentence length
@@ -25,9 +24,10 @@ class LengthCurveView @JvmOverloads constructor(
     attrs: AttributeSet? = null,
 ) : View(context, attrs) {
 
-    private var maxLength: Int = 5
-    private var gradient: Double = 1.0
-    private var isEnabled: Boolean = true
+    private var curveConfig = KuchiguseConfig.DEFAULT
+    private val path = Path()
+    private val fill = Path()
+    private val gridLabels = arrayOf("0%", "25%", "50%", "75%", "100%")
     private val brandColor: Int = SettingsUi.accentColor(context)
 
     private val axisPaint = Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
@@ -53,21 +53,16 @@ class LengthCurveView @JvmOverloads constructor(
         color = 0xFF8A8A8E.toInt()
         textSize = sp(10)
     }
-    private val curveFill = paintFill()
-
-    private fun paintFill(): Paint = Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+    private val curveFill = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.argb(0x28, Color.red(brandColor), Color.green(brandColor), Color.blue(brandColor))
         style = Paint.Style.FILL
     }
 
     fun setParams(maxLength: Int, gradient: Double) {
-        this.maxLength = maxLength.coerceAtLeast(0)
-        this.gradient = if (gradient.isFinite() && gradient > 0) gradient else 1.0
-        invalidate()
-    }
-
-    override fun setEnabled(enabled: Boolean) {
-        this.isEnabled = enabled
+        val length = maxLength.coerceAtLeast(0)
+        val exponent = if (gradient.isFinite() && gradient > 0) gradient else 1.0
+        if (curveConfig.maxLength == length && curveConfig.lengthGradient == exponent) return
+        curveConfig = curveConfig.copy(maxLength = length, lengthGradient = exponent)
         invalidate()
     }
 
@@ -102,24 +97,22 @@ class LengthCurveView @JvmOverloads constructor(
         labelPaint.alpha = a
         curveFill.alpha = (0x33 * alpha).toInt()
 
-        val steps = if (maxLength <= 0) 0 else maxLength
-        fun xOf(len: Float): Float = padL + (len / steps) * plotW
+        val maxLength = curveConfig.maxLength
         fun yOf(p: Double): Float = padT + ((1.0 - p.coerceIn(0.0, 1.0)) * plotH).toFloat()
 
         // gridlines at y = 100%, 75%, 50%, 25%, 0%
-        for (qt in listOf(0.0, 0.25, 0.5, 0.75, 1.0)) {
-            val gy = yOf(qt)
-            canvas.drawLine(padL, gy, w - padR, gy, if (qt == 0.0 || qt == 1.0) axisPaint else gridPaint)
-            val label = "${(qt * 100).roundToInt()}%"
+        for (i in gridLabels.indices) {
+            val gy = yOf(i / 4.0)
+            canvas.drawLine(padL, gy, w - padR, gy, if (i == 0 || i == 4) axisPaint else gridPaint)
             canvas.drawText(
-                label, w - padR, gy - dpI(3),
+                gridLabels[i], w - padR, gy - dpI(3),
                 labelPaint.apply { textAlign = Paint.Align.RIGHT }
             )
         }
         // x axis line
         canvas.drawLine(padL, yOf(0.0), w - padR, yOf(0.0), axisPaint)
 
-        if (steps == 0) {
+        if (maxLength == 0) {
             canvas.drawText(
                 "off", padL, padT + dpI(12),
                 labelPaint.apply { textAlign = Paint.Align.LEFT }
@@ -127,28 +120,19 @@ class LengthCurveView @JvmOverloads constructor(
             return
         }
 
-        val path = Path()
-        val fill = Path()
-        val first = 0f
-        fill.moveTo(xOf(first), yOf(1.0))
-        // 整条曲线共用一个 config。原来是每个点 new 一个，而 [KuchiguseConfig.lengthProbability]
-        // 只读 maxLength 和 lengthGradient 两个字段 —— 每次 new 顺带把默认的 affixes /
-        // replacements 两个 list 也分配一遍，全是白扔的垃圾。实测每帧省 3~7 µs。
-        val curveConfig = KuchiguseConfig(maxLength = maxLength, lengthGradient = gradient)
-        var started = false
-        for (len in 0..steps) {
-            val p = curveConfig.lengthProbability(len.toDouble().roundToInt())
-            val x = xOf(len.toFloat())
-            val y = yOf(p)
-            if (!started) {
-                path.moveTo(x, y)
-                fill.lineTo(x, y)
-                started = true
-            } else {
-                path.lineTo(x, y)
-                fill.lineTo(x, y)
-            }
-            canvas.drawCircle(x, y, dpI(2), dotPaint)
+        path.rewind()
+        fill.rewind()
+        fill.moveTo(padL, yOf(1.0))
+        // 每个横向像素最多采一个区间，保留真实句长与两个端点。
+        val steps = minOf(maxLength, plotW.toInt().coerceAtLeast(1))
+        val dotRadius = dpI(2)
+        for (i in 0..steps) {
+            val len = (i.toLong() * maxLength / steps).toInt()
+            val x = padL + len.toFloat() / maxLength * plotW
+            val y = yOf(curveConfig.lengthProbability(len))
+            if (i == 0) path.moveTo(x, y) else path.lineTo(x, y)
+            fill.lineTo(x, y)
+            canvas.drawCircle(x, y, dotRadius, dotPaint)
         }
         fill.lineTo(w - padR, yOf(0.0))
         fill.lineTo(padL, yOf(0.0))

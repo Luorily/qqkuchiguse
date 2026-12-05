@@ -5,7 +5,6 @@
  */
 package io.github.fnyoat.qqkuchiguse.config
 
-import android.content.Context
 import android.util.Log
 import org.json.JSONArray
 import org.json.JSONObject
@@ -19,6 +18,9 @@ data class AffixItem(
     val text: String,
     val weight: Int = 100
 ) {
+    /** 防复读计数按类型和文本共享，编辑权重不改变键。 */
+    internal val streakKey = "$kind:$text"
+
     fun toJson(): JSONObject = JSONObject()
         .put("kind", if (kind == AffixKind.PREFIX) "prefix" else "suffix")
         .put("text", text)
@@ -314,10 +316,8 @@ data class KuchiguseConfig(
      */
     fun enabledForSession(sessionKey: String?, isGroup: Boolean): Boolean {
         if (!enabled) return false
-        if (listModeFor(isGroup) == ListMode.BLACKLIST) {
-            return !(!sessionKey.isNullOrBlank() && sessionKey in activeList(isGroup))
-        }
-        return !sessionKey.isNullOrBlank() && sessionKey in activeList(isGroup)
+        val listed = sessionListed(sessionKey, isGroup)
+        return if (listModeFor(isGroup) == ListMode.WHITELIST) listed else !listed
     }
 
     /**
@@ -348,52 +348,39 @@ data class KuchiguseConfig(
      * 那份，行为明确。删另一份只能显式做：名单页删除（[withoutListedIn]）或清空
      * （[withClearedList]）。空 key 直接忽略，写进去只会留下一条谁也匹配不上的幽灵条目。
      */
-    fun withSessionListed(sessionKey: String, isGroup: Boolean, listed: Boolean): KuchiguseConfig =
-        if (sessionKey.isBlank()) this
-        else if (listed) addToActiveList(sessionKey, isGroup)
-        else removeFromActiveList(sessionKey, isGroup)
-
-    /** 加进当前生效的那一份，不动另一份。 */
-    private fun addToActiveList(sessionKey: String, isGroup: Boolean): KuchiguseConfig {
-        val whitelist = listModeFor(isGroup) == ListMode.WHITELIST
-        return if (isGroup) {
-            if (whitelist) copy(groupWhitelist = groupWhitelist + sessionKey)
-            else copy(groupBlacklist = groupBlacklist + sessionKey)
-        } else {
-            if (whitelist) copy(singleWhitelist = singleWhitelist + sessionKey)
-            else copy(singleBlacklist = singleBlacklist + sessionKey)
-        }
-    }
-
-    /** 只从当前生效的那一份里移出，不动另一份。 */
-    private fun removeFromActiveList(sessionKey: String, isGroup: Boolean): KuchiguseConfig {
-        val whitelist = listModeFor(isGroup) == ListMode.WHITELIST
-        return if (isGroup) {
-            if (whitelist) copy(groupWhitelist = groupWhitelist - sessionKey)
-            else copy(groupBlacklist = groupBlacklist - sessionKey)
-        } else {
-            if (whitelist) copy(singleWhitelist = singleWhitelist - sessionKey)
-            else copy(singleBlacklist = singleBlacklist - sessionKey)
-        }
+    fun withSessionListed(sessionKey: String, isGroup: Boolean, listed: Boolean): KuchiguseConfig {
+        if (sessionKey.isBlank()) return this
+        val mode = listModeFor(isGroup)
+        val keys = listIn(isGroup, mode)
+        if ((sessionKey in keys) == listed) return this
+        return withList(isGroup, mode, if (listed) keys + sessionKey else keys - sessionKey)
     }
 
     /** 从指定的那一份名单里移除。 */
     fun withoutListedIn(isGroup: Boolean, mode: ListMode, sessionKey: String): KuchiguseConfig =
-        when {
-            isGroup && mode == ListMode.WHITELIST -> copy(groupWhitelist = groupWhitelist - sessionKey)
-            isGroup -> copy(groupBlacklist = groupBlacklist - sessionKey)
-            mode == ListMode.WHITELIST -> copy(singleWhitelist = singleWhitelist - sessionKey)
-            else -> copy(singleBlacklist = singleBlacklist - sessionKey)
-        }
+        withList(isGroup, mode, listIn(isGroup, mode) - sessionKey)
 
     /** 清空指定的那一份名单。 */
     fun withClearedList(isGroup: Boolean, mode: ListMode): KuchiguseConfig =
+        withList(isGroup, mode, emptySet())
+
+    private fun withList(isGroup: Boolean, mode: ListMode, keys: Set<String>): KuchiguseConfig =
         when {
-            isGroup && mode == ListMode.WHITELIST -> copy(groupWhitelist = emptySet())
-            isGroup -> copy(groupBlacklist = emptySet())
-            mode == ListMode.WHITELIST -> copy(singleWhitelist = emptySet())
-            else -> copy(singleBlacklist = emptySet())
+            isGroup && mode == ListMode.WHITELIST -> copy(groupWhitelist = keys)
+            isGroup -> copy(groupBlacklist = keys)
+            mode == ListMode.WHITELIST -> copy(singleWhitelist = keys)
+            else -> copy(singleBlacklist = keys)
         }
+
+    internal fun withSessionListsFrom(other: KuchiguseConfig) = copy(
+        singleWhitelist = other.singleWhitelist,
+        singleBlacklist = other.singleBlacklist,
+        groupWhitelist = other.groupWhitelist,
+        groupBlacklist = other.groupBlacklist,
+    )
+
+    internal val sessionListEntryCount: Int
+        get() = singleWhitelist.size + singleBlacklist.size + groupWhitelist.size + groupBlacklist.size
 
     /** 四份名单里有没有一条，判定前用来决定要不要去解析会话 key。 */
     fun hasAnyList(): Boolean =
@@ -484,6 +471,8 @@ data class KuchiguseConfig(
             "干嘛", "干吗", "喇嘛", "唢呐", "毛呢", "拿捏", "揉捏", "爪哇", "哗啦", "呼啦", "咔哒",
         )
 
+        internal val DEFAULT = KuchiguseConfig()
+
         /**
          * 读分类型配置。表里没有这一类时，用旧的那几个全局字段给它铺一份。
          *
@@ -552,122 +541,124 @@ data class KuchiguseConfig(
             val publicAffixes: List<AffixItem>,
         )
 
-        fun fromJson(json: String): KuchiguseConfig {
-            if (json.isBlank()) return KuchiguseConfig()
-            return try {
-                val o = JSONObject(json)
-                fun parseArray(key: String): List<String> {
-                    val a = o.optJSONArray(key) ?: return emptyList()
-                    return (0 until a.length()).mapNotNull { a.optString(it) }
+        fun fromJson(json: String): KuchiguseConfig = try {
+            decode(json)
+        } catch (t: Throwable) {
+            Log.w("KuchiguseConfig", "config parse failed, falling back to defaults", t)
+            DEFAULT
+        }
+
+        /** 文件读取方需要区分有效默认值与解析失败。 */
+        internal fun decode(json: String): KuchiguseConfig {
+            if (json.isBlank()) return DEFAULT
+            val o = JSONObject(json)
+            fun parseArray(key: String): List<String> {
+                val a = o.optJSONArray(key) ?: return emptyList()
+                return (0 until a.length()).mapNotNull { a.optString(it) }
+            }
+            val affixes = (o.optJSONArray("affixes")?.let { a ->
+                (0 until a.length()).mapNotNull { idx ->
+                    a.optJSONObject(idx)?.let { AffixItem.fromJson(it) }
                 }
-                val affixes = (o.optJSONArray("affixes")?.let { a ->
+            } ?: emptyList()).ifEmpty {
+                parseArray("tics").map { AffixItem(AffixKind.SUFFIX, it, 100) }
+            }
+            val replacements = if (o.has("replacements")) {
+                o.optJSONArray("replacements")?.let { a ->
                     (0 until a.length()).mapNotNull { idx ->
-                        a.optJSONObject(idx)?.let { AffixItem.fromJson(it) }
-                    }
-                } ?: emptyList()).ifEmpty {
-                    parseArray("tics").map { AffixItem(AffixKind.SUFFIX, it, 100) }
-                }
-                val replacements = if (o.has("replacements")) {
-                    o.optJSONArray("replacements")?.let { a ->
-                        (0 until a.length()).mapNotNull { idx ->
-                            a.optJSONObject(idx)?.let { Replacement.fromJson(it) }
-                        }
-                    } ?: emptyList()
-                } else {
-                    listOf(Replacement("怎么", "怎喵"))
-                }
-                val tailParticleMode = TailParticleMode.fromJson(o.optString("tailParticleMode", ""))
-                    ?: TailParticleMode.SKIP
-                val tailParticles = if (o.has("tailParticles")) {
-                    parseArray("tailParticles").map { it.trim() }.filter { it.isNotEmpty() }.distinct()
-                } else {
-                    DEFAULT_TAIL_PARTICLES
-                }
-                val tailProtectedWords = if (o.has("tailProtectedWords")) {
-                    parseArray("tailProtectedWords").map { it.trim() }.filter { it.isNotEmpty() }.distinct()
-                } else {
-                    DEFAULT_TAIL_PROTECTED_WORDS
-                }
-                // 单聊、群聊各有一份「生效哪份名单」的选择，另一份照存不误。
-                // 旧的 listMode / sessionWhitelist / sessionBlacklist / *ChatsOff 都不迁移：
-                // 旧模型是一份名单加整类开关，新模型是两份名单各管一类，语义没法等价翻译，
-                // 硬搬过去会得出和用户预期相反的结果，所以升级后按新默认值走。
-                fun parseMode(key: String): ListMode =
-                    if (o.optString(key, "blacklist") == "whitelist") ListMode.WHITELIST else ListMode.BLACKLIST
-                val singleMode = parseMode("singleListMode")
-                val groupMode = parseMode("groupListMode")
-                fun parseSet(key: String): Set<String> =
-                    parseArray(key).filter { it.isNotBlank() }.toSet()
-                val parsedPublicAffixes = o.optJSONArray("imageDescAffixes")?.let { a ->
-                    (0 until a.length()).mapNotNull { idx ->
-                        a.optJSONObject(idx)?.let { AffixItem.fromJson(it) }
+                        a.optJSONObject(idx)?.let { Replacement.fromJson(it) }
                     }
                 } ?: emptyList()
-                val kindsRead = readCaptionKinds(
-                    o.optJSONObject("imageDescKinds"),
-                    mode = ImageDescMode.entries
-                        .firstOrNull { it.name.equals(o.optString("imageDescMode", ""), true) }
-                        ?: if (o.optBoolean("imageDescAffix", false)) ImageDescMode.MAIN else ImageDescMode.OFF,
-                    legacyRandomBase = o.optBoolean("imageDescRandomBase", false),
-                    legacyBases = o.optJSONArray("imageDescBases")?.let { a ->
-                        (0 until a.length()).map { a.optString(it, "") }.filter { it.isNotBlank() }
-                    } ?: emptyList(),
-                    legacyAffixes = parsedPublicAffixes,
-                )
-                KuchiguseConfig(
-                    enabled = o.optBoolean("enabled", true),
-                    probabilityExpr = o.optString("probability", "1"),
-                    scope = if (o.optString("scope", "sentence") == "whole") Scope.WHOLE_MESSAGE else Scope.PER_SENTENCE,
-                    affixes = affixes,
-                    affixRepeatPenalty = o.optDouble("affixRepeatPenalty", 20.0)
-                        .coerceIn(0.0, 99.0),
-                    allowPrefixSuffixTogether = o.optBoolean("allowPrefixSuffixTogether", false),
-                    panguMode = o.optString("panguMode", "").let { raw ->
-                        PanguMode.entries.firstOrNull { it.name.equals(raw, true) }
-                            // 老配置里没有 panguMode，只有那个 boolean：true 就是「只对接缝」
-                            ?: if (o.optBoolean("affixSpaceCjkLatin", false)) PanguMode.AFFIX else PanguMode.OFF
-                    },
-                    affixSpaceLatinLatin = o.optBoolean("affixSpaceLatinLatin", true),
-                    imageDescMode = ImageDescMode.entries
-                        .firstOrNull { it.name.equals(o.optString("imageDescMode", ""), true) }
-                        // v101 只有一个布尔开关：开着的按「用主表」迁移
-                        ?: if (o.optBoolean("imageDescAffix", false)) ImageDescMode.MAIN else ImageDescMode.OFF,
-                    // 旧版每类自己的口癖表并进公共表：表里写着的排前面，并出来的接着排，去重。
-                    imageDescAffixes = (parsedPublicAffixes + kindsRead.publicAffixes).distinct(),
-                    imageDescKinds = kindsRead.kinds,
-                    botChinesePeriod = o.optBoolean("botChinesePeriod", false),
-                    lineEndsSentence = o.optBoolean("lineEndsSentence", false),
-                    affixTailTilde = o.optBoolean("affixTailTilde", false),
-                    tailParticleMode = tailParticleMode,
-                    tailParticles = tailParticles,
-                    tailProtectedWords = tailProtectedWords,
-                    replacements = replacements,
-                    ignoreUrl = o.optBoolean("ignoreUrl", true),
-                    ignoreEmoji = o.optBoolean("ignoreEmoji", true),
-                    ignoreRandomLike = o.optBoolean("ignoreRandom", true),
-                    hideSessionNumber = o.optBoolean("hideSessionNumber", false),
-                    maxLength = o.optInt("maxLength", KuchiguseConfig().maxLength),
-                    lengthGradient = o.optDouble("lengthGradient", 1.0),
-                    stability = o.optDouble("stability", KuchiguseConfig().stability),
-                    stabilityMinGuaranteed = o.optInt("stabilityMinGuaranteed", KuchiguseConfig().stabilityMinGuaranteed),
-                    lengthAutoAdjustPool = o.optBoolean("lengthAutoAdjustPool", false),
-                    antithesisEnabled = o.optBoolean("antithesis", false),
-                    blockKeywords = parseArray("blocks"),
-                    floatEnabled = o.optBoolean("floatEnabled", true),
-                    floatSizeDp = o.optInt("floatSizeDp", 20),
-                    floatAlpha = o.optDouble("floatAlpha", 0.5).toFloat(),
-                    singleListMode = singleMode,
-                    groupListMode = groupMode,
-                    singleWhitelist = parseSet("singleWhitelist"),
-                    singleBlacklist = parseSet("singleBlacklist"),
-                    groupWhitelist = parseSet("groupWhitelist"),
-                    groupBlacklist = parseSet("groupBlacklist"),
-                )
-            } catch (t: Throwable) {
-                // 静默回落成默认值等于「用户配置被清空」，至少要留下痕迹
-                Log.w("KuchiguseConfig", "config parse failed, falling back to defaults", t)
-                KuchiguseConfig()
+            } else {
+                listOf(Replacement("怎么", "怎喵"))
             }
+            val tailParticleMode = TailParticleMode.fromJson(o.optString("tailParticleMode", ""))
+                ?: TailParticleMode.SKIP
+            val tailParticles = if (o.has("tailParticles")) {
+                parseArray("tailParticles").map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+            } else {
+                DEFAULT_TAIL_PARTICLES
+            }
+            val tailProtectedWords = if (o.has("tailProtectedWords")) {
+                parseArray("tailProtectedWords").map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+            } else {
+                DEFAULT_TAIL_PROTECTED_WORDS
+            }
+            // 单聊、群聊各有一份「生效哪份名单」的选择，另一份照存不误。
+            // 旧的 listMode / sessionWhitelist / sessionBlacklist / *ChatsOff 都不迁移：
+            // 旧模型是一份名单加整类开关，新模型是两份名单各管一类，语义没法等价翻译，
+            // 硬搬过去会得出和用户预期相反的结果，所以升级后按新默认值走。
+            fun parseMode(key: String): ListMode =
+                if (o.optString(key, "blacklist") == "whitelist") ListMode.WHITELIST else ListMode.BLACKLIST
+            val singleMode = parseMode("singleListMode")
+            val groupMode = parseMode("groupListMode")
+            fun parseSet(key: String): Set<String> =
+                parseArray(key).filter { it.isNotBlank() }.toSet()
+            val parsedPublicAffixes = o.optJSONArray("imageDescAffixes")?.let { a ->
+                (0 until a.length()).mapNotNull { idx ->
+                    a.optJSONObject(idx)?.let { AffixItem.fromJson(it) }
+                }
+            } ?: emptyList()
+            val kindsRead = readCaptionKinds(
+                o.optJSONObject("imageDescKinds"),
+                mode = ImageDescMode.entries
+                    .firstOrNull { it.name.equals(o.optString("imageDescMode", ""), true) }
+                    ?: if (o.optBoolean("imageDescAffix", false)) ImageDescMode.MAIN else ImageDescMode.OFF,
+                legacyRandomBase = o.optBoolean("imageDescRandomBase", false),
+                legacyBases = o.optJSONArray("imageDescBases")?.let { a ->
+                    (0 until a.length()).map { a.optString(it, "") }.filter { it.isNotBlank() }
+                } ?: emptyList(),
+                legacyAffixes = parsedPublicAffixes,
+            )
+            return KuchiguseConfig(
+                enabled = o.optBoolean("enabled", true),
+                probabilityExpr = o.optString("probability", "1"),
+                scope = if (o.optString("scope", "sentence") == "whole") Scope.WHOLE_MESSAGE else Scope.PER_SENTENCE,
+                affixes = affixes,
+                affixRepeatPenalty = o.optDouble("affixRepeatPenalty", 20.0)
+                    .coerceIn(0.0, 99.0),
+                allowPrefixSuffixTogether = o.optBoolean("allowPrefixSuffixTogether", false),
+                panguMode = o.optString("panguMode", "").let { raw ->
+                    PanguMode.entries.firstOrNull { it.name.equals(raw, true) }
+                        // 老配置里没有 panguMode，只有那个 boolean：true 就是「只对接缝」
+                        ?: if (o.optBoolean("affixSpaceCjkLatin", false)) PanguMode.AFFIX else PanguMode.OFF
+                },
+                affixSpaceLatinLatin = o.optBoolean("affixSpaceLatinLatin", true),
+                imageDescMode = ImageDescMode.entries
+                    .firstOrNull { it.name.equals(o.optString("imageDescMode", ""), true) }
+                    // v101 只有一个布尔开关：开着的按「用主表」迁移
+                    ?: if (o.optBoolean("imageDescAffix", false)) ImageDescMode.MAIN else ImageDescMode.OFF,
+                // 旧版每类自己的口癖表并进公共表：表里写着的排前面，并出来的接着排，去重。
+                imageDescAffixes = (parsedPublicAffixes + kindsRead.publicAffixes).distinct(),
+                imageDescKinds = kindsRead.kinds,
+                botChinesePeriod = o.optBoolean("botChinesePeriod", false),
+                lineEndsSentence = o.optBoolean("lineEndsSentence", false),
+                affixTailTilde = o.optBoolean("affixTailTilde", false),
+                tailParticleMode = tailParticleMode,
+                tailParticles = tailParticles,
+                tailProtectedWords = tailProtectedWords,
+                replacements = replacements,
+                ignoreUrl = o.optBoolean("ignoreUrl", true),
+                ignoreEmoji = o.optBoolean("ignoreEmoji", true),
+                ignoreRandomLike = o.optBoolean("ignoreRandom", true),
+                hideSessionNumber = o.optBoolean("hideSessionNumber", false),
+                maxLength = o.optInt("maxLength", DEFAULT.maxLength),
+                lengthGradient = o.optDouble("lengthGradient", 1.0),
+                stability = o.optDouble("stability", DEFAULT.stability),
+                stabilityMinGuaranteed = o.optInt("stabilityMinGuaranteed", DEFAULT.stabilityMinGuaranteed),
+                lengthAutoAdjustPool = o.optBoolean("lengthAutoAdjustPool", false),
+                antithesisEnabled = o.optBoolean("antithesis", false),
+                blockKeywords = parseArray("blocks"),
+                floatEnabled = o.optBoolean("floatEnabled", true),
+                floatSizeDp = o.optInt("floatSizeDp", 20),
+                floatAlpha = o.optDouble("floatAlpha", 0.5).toFloat(),
+                singleListMode = singleMode,
+                groupListMode = groupMode,
+                singleWhitelist = parseSet("singleWhitelist"),
+                singleBlacklist = parseSet("singleBlacklist"),
+                groupWhitelist = parseSet("groupWhitelist"),
+                groupBlacklist = parseSet("groupBlacklist"),
+            )
         }
     }
 }
