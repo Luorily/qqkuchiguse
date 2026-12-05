@@ -323,7 +323,8 @@ object KuchiguseEngine {
                     forced = forced && !blockedByParticle,
                     ignored = ignored,
                     dots = 0.0,
-                    operable = !forced && !ignored && !isPunctPlaceholder(text),
+                    operable = !forced && !ignored && !isPunctPlaceholder(text) &&
+                        trailingDecorStart(text) > 0,
                     lenProb = cfg.lengthProbability(text.length),
                 ),
             )
@@ -595,7 +596,13 @@ object KuchiguseEngine {
         for (a in cfg.affixes) {
             val t = a.text
             if (t.isEmpty()) continue
-            if (sentence.startsWith(t) || body.endsWith(t)) return true
+            if (sentence.startsWith(t) || body.endsWith(t) || sentence.endsWith(t)) return true
+            val plain = stripTrailingDecor(t).first
+            if (plain.isNotEmpty() && plain != t && body.endsWith(plain)) return true
+            if (plain.isEmpty()) {
+                val start = sentence.lastIndexOf(t)
+                if (start >= 0 && stripTrailingDecor(sentence.substring(start + t.length)).first.isBlank()) return true
+            }
         }
         return false
     }
@@ -640,7 +647,7 @@ object KuchiguseEngine {
     ): String {
         val s = applyReplacements(sentence, cfg)
         val (core, decor) = stripTrailingDecor(s)
-        if (alreadyGlued(s, core, cfg)) return s
+        if (core.isBlank() || alreadyGlued(s, core, cfg)) return s
         if (affix.kind == AffixKind.PREFIX) {
             // 句首就是链接或密钥的话，前缀贴上去等于改写了它，这个句子放弃。
             if (startsProtected(s, cfg)) return s
@@ -695,19 +702,32 @@ object KuchiguseEngine {
      * 确保无论是「呢？😂」还是「呢😂？」都能准确剥到「呢」字上，后缀口癖也始终落在标点与表情之前。
      */
     fun stripTrailingDecor(s: String): Pair<String, String> {
+        val end = trailingDecorStart(s)
+        return s.substring(0, end) to s.substring(end)
+    }
+
+    private fun trailingDecorStart(s: String): Int {
         var end = s.length
         while (end > 0) {
+            val textStart = TailDecorations.startBefore(s, end)
+            if (textStart < end) {
+                end = textStart
+                continue
+            }
             val anchor = end - finalTerminatorLen(s, end)
-            val punctStart = punctRunEndingAt(s, anchor)
-            if (punctStart >= 0) {
-                end = punctStart
+            // 逐个剥离标点，让完整的「（笑）」先于结尾右括号被识别。
+            var punctEnd = anchor
+            while (punctEnd > 0 && isSpaceOrTab(s[punctEnd - 1])) punctEnd--
+            if (punctEnd > 0 && isTrailingPunct(s[punctEnd - 1])) {
+                val wrapped = TailDecorations.startBefore(s, punctEnd)
+                end = if (wrapped < punctEnd) wrapped else punctEnd - 1
             } else {
                 val emojiStart = trailingEmojiStart(s, end)
                 if (emojiStart == end) break
                 end = emojiStart
             }
         }
-        return s.substring(0, end) to s.substring(end)
+        return end
     }
 
     /** 句末语气词匹配结果：[stem] 为去掉句末语气词后的句干，[particleSpan] 为被剥离的语气词片段。 */
@@ -823,9 +843,17 @@ object KuchiguseEngine {
         val curBuf = StringBuilder()
         var i = 0
         while (i < text.length) {
+            val decorationEnd = TailDecorations.endAt(text, i)
+            if (decorationEnd > i) {
+                curBuf.append(text, i, decorationEnd)
+                i = decorationEnd
+                continue
+            }
             if (isEmojiCodePoint(text.codePointAt(i))) {
                 val runEnd = emojiRunEnd(text, i)
-                val endsChunk = runEnd < text.length && !isChunkBoundary(text[runEnd])
+                val endsChunk = runEnd < text.length && !isChunkBoundary(text[runEnd]) &&
+                    TailDecorations.endAt(text, runEnd) == runEnd &&
+                    stripTrailingDecor(text.substring(runEnd)).first.isNotBlank()
                 if (endsChunk && curBuf.isNotEmpty()) {
                     curBuf.append(text, i, runEnd)
                     chunks.add(curBuf.toString())

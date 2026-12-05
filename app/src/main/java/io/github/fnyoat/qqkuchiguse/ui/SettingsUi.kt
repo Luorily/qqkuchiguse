@@ -708,6 +708,7 @@ object SettingsUi {
         rightValue: String = "",
         danger: Boolean = false,
         showChevron: Boolean = true,
+        valueBelowTitle: Boolean = false,
         onClick: () -> Unit,
     ): Pair<LinearLayout, TextView> {
         val row = LinearLayout(ctx).apply {
@@ -738,11 +739,16 @@ object SettingsUi {
 
         val valueTv = TextView(ctx).apply {
             text = rightValue
-            textSize = 14f
+            textSize = if (valueBelowTitle) 12.5f else 14f
             setTextColor(color(ctx, R.color.text_secondary))
             setPadding(0, 0, dp(ctx, if (showChevron) 8 else 0), 0)
         }
-        row.addView(valueTv)
+        if (valueBelowTitle) {
+            valueTv.setPadding(0, dp(ctx, 3), dp(ctx, 8), 0)
+            col.addView(valueTv)
+        } else {
+            row.addView(valueTv)
+        }
 
         if (showChevron) {
             val chevronColor = if (isNight(ctx)) 0xFF636368.toInt() else 0xFFC2C2C7.toInt()

@@ -64,7 +64,7 @@ jobs:
         run: |
           export ANDROID_HOME="${ANDROID_HOME:-$HOME/android-sdk}"
           export ANDROID_SDK_ROOT="$ANDROID_HOME"
-          ./gradlew :app:testLegacyDebugUnitTest :app:assembleLegacyRelease :app:assembleModernRelease
+          ./gradlew :app:testLegacyDebugUnitTest :app:testModernDebugUnitTest :app:assembleLegacyRelease :app:assembleModernRelease
 
       - name: Prepare release artifacts and SHA-256 checksums
         run: |

@@ -12,6 +12,8 @@ import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.text.Editable
 import android.text.InputType
 import android.text.SpannableStringBuilder
@@ -49,6 +51,7 @@ import io.github.fnyoat.qqkuchiguse.engine.KuchiguseEngine
 import io.github.fnyoat.qqkuchiguse.ui.FlowLayout
 import io.github.fnyoat.qqkuchiguse.ui.QqKuchiguseIconDrawable
 import io.github.fnyoat.qqkuchiguse.ui.SettingsUi
+import io.github.fnyoat.qqkuchiguse.util.MathExprEvaluator
 import java.util.Locale
 
 /**
@@ -59,18 +62,18 @@ import java.util.Locale
  */
 class SettingsActivity : Activity() {
 
-    private enum class SubPage(val title: String, val showSaveBtn: Boolean = false) {
-        HOME("口癖设置", false),
-        AFFIXES("前后缀口癖词表", false),
-        TAIL_PARTICLE("句末语气词处理", false),
-        FORMAT("抽签范围与排版", true),
-        REPLACEMENTS("正文词语替换", false),
-        PROBABILITY("命中概率与句长门控", true),
-        IMAGE_CAPTION("图片与表情外显", false),
-        SESSION_SCOPE("会话黑白名单", false),
-        FILTERS("内容安全与屏蔽词", true),
-        FLOAT_STYLE("悬浮球尺寸与隐私", true),
-        TESTER("实时效果检测台", false),
+    private enum class SubPage(val title: String) {
+        HOME("口癖设置"),
+        AFFIXES("前后缀口癖词表"),
+        TAIL_PARTICLE("句末语气词处理"),
+        FORMAT("抽签范围与排版"),
+        REPLACEMENTS("正文词语替换"),
+        PROBABILITY("出现频率"),
+        IMAGE_CAPTION("图片与表情外显"),
+        SESSION_SCOPE("会话黑白名单"),
+        FILTERS("内容安全与屏蔽词"),
+        FLOAT_STYLE("聊天悬浮球"),
+        TESTER("试一句"),
     }
 
     private companion object {
@@ -81,6 +84,11 @@ class SettingsActivity : Activity() {
             "今晚去网吧！你在干嘛？",
             "今天天气真不错，出去散步吧！",
             "床前明月光，疑是地上霜。",
+            "我喜欢你www",
+            "我喜欢你hhh",
+            "我喜欢你.jpg",
+            "好开心（确信）！",
+            "今天好累QAQ",
         )
     }
 
@@ -89,6 +97,12 @@ class SettingsActivity : Activity() {
     private var configWarning: View? = null
     private var isBindingUi = false
     private var resumedOnce = false
+    private val saveHandler = Handler(Looper.getMainLooper())
+    private val saveTask = Runnable { persistConfig() }
+    private val hideSaveStatus = Runnable { saveStatusRow.visibility = View.GONE }
+    private lateinit var saveStatusRow: LinearLayout
+    private lateinit var saveStatusText: TextView
+    private lateinit var retrySaveButton: TextView
 
     private lateinit var topBar: SettingsUi.QuiTopBarHolder
     private lateinit var pageScroll: ScrollView
@@ -98,7 +112,6 @@ class SettingsActivity : Activity() {
 
     // 主列表行右侧状态摘要 TextView
     private lateinit var homeEnableSwitch: Switch
-    private lateinit var homeFloatSwitch: Switch
     private val homeSummaries = mutableMapOf<SubPage, TextView>()
 
     // 二级子页面控件
@@ -201,8 +214,12 @@ class SettingsActivity : Activity() {
 
     override fun onPause() {
         super.onPause()
-        collectTextFieldsIntoCurrent()
-        persistConfig(showToast = false)
+        persistConfig()
+    }
+
+    override fun onDestroy() {
+        saveHandler.removeCallbacksAndMessages(null)
+        super.onDestroy()
     }
 
     @Deprecated("Deprecated in Java")
@@ -212,7 +229,7 @@ class SettingsActivity : Activity() {
             return
         }
         @Suppress("DEPRECATION")
-        super.onBackPressed()
+        if (persistConfig()) super.onBackPressed()
     }
 
     // =========================================================================
@@ -228,14 +245,25 @@ class SettingsActivity : Activity() {
         topBar = SettingsUi.buildQuiTopBar(
             activity = this,
             initialTitle = SubPage.HOME.title,
-            actionText = getString(R.string.save),
-            onAction = { saveExplicitly() },
             onBack = {
-                if (activeScreen != SubPage.HOME) navigateTo(SubPage.HOME) else finish()
+                if (activeScreen != SubPage.HOME) navigateTo(SubPage.HOME)
+                else if (persistConfig()) finish()
             },
         )
         topBar.actionView.visibility = View.GONE
         root.addView(topBar.view, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+        saveStatusRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(16), dp(4), dp(16), dp(4))
+            visibility = View.GONE
+        }
+        saveStatusText = SettingsUi.groupFooterNote(this, "").apply { setPadding(0, 0, 0, 0) }
+        saveStatusText.accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+        saveStatusRow.addView(saveStatusText, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+        retrySaveButton = SettingsUi.actionButton(this, "重试", filled = false) { persistConfig() }
+        saveStatusRow.addView(retrySaveButton)
+        root.addView(saveStatusRow, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
 
         pageContainer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -284,6 +312,7 @@ class SettingsActivity : Activity() {
             SubPage.TESTER -> buildTesterSubPage()
         }
         bindPage(page)
+        watchTextInputs(page)
         pageContainer.addView(view, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
         view
     }
@@ -291,14 +320,12 @@ class SettingsActivity : Activity() {
     private fun navigateTo(target: SubPage) {
         if (target == activeScreen) return
         // 离开子页面时自动收拢并保存输入框改动
-        collectTextFieldsIntoCurrent()
-        persistConfig(showToast = false)
+        if (!persistConfig()) return
 
         screenViews.getValue(activeScreen).visibility = View.GONE
         activeScreen = target
         pageView(target).visibility = View.VISIBLE
         topBar.titleView.text = target.title
-        topBar.actionView.visibility = if (target.showSaveBtn) View.VISIBLE else View.GONE
 
         if (target == SubPage.HOME) {
             refreshHomeSummaries()
@@ -325,23 +352,16 @@ class SettingsActivity : Activity() {
         ) { checked ->
             if (isBindingUi) return@quiSwitchRow
             current = current.copy(enabled = checked)
-            persistConfig(showToast = false)
+            persistConfig()
         }
         homeEnableSwitch = masterSw
         baseGroup.addView(enableRow, fullLp)
         baseGroup.addView(SettingsUi.quiIndentedDivider(this, leftIndentDp = 48))
 
-        val (floatRow, fSw) = SettingsUi.quiSwitchRow(
-            ctx = this,
-            title = getString(R.string.float_enable),
-            subtitle = getString(R.string.float_enable_hint),
-            initial = current.floatEnabled,
-        ) { checked ->
-            if (isBindingUi) return@quiSwitchRow
-            updateFloatEnabled(checked)
+        val (testRow, _) = SettingsUi.quiNavRow(this, SubPage.TESTER.title, rightValue = "效果预览") {
+            navigateTo(SubPage.TESTER)
         }
-        homeFloatSwitch = fSw
-        baseGroup.addView(floatRow, fullLp)
+        baseGroup.addView(testRow, fullLp)
         page.addView(baseGroup, fullLp)
 
         fun addPageGroup(title: String, vararg destinations: SubPage) {
@@ -349,7 +369,10 @@ class SettingsActivity : Activity() {
             val group = SettingsUi.quiGroupCard(this)
             destinations.forEachIndexed { index, destination ->
                 if (index > 0) group.addView(SettingsUi.quiIndentedDivider(this))
-                val (row, summary) = SettingsUi.quiNavRow(this, destination.title) { navigateTo(destination) }
+                val (row, summary) = SettingsUi.quiNavRow(
+                    this, destination.title,
+                    valueBelowTitle = destination == SubPage.PROBABILITY || destination == SubPage.SESSION_SCOPE,
+                ) { navigateTo(destination) }
                 homeSummaries[destination] = summary
                 group.addView(row, fullLp)
             }
@@ -358,17 +381,12 @@ class SettingsActivity : Activity() {
 
         addPageGroup("改写规则", SubPage.AFFIXES, SubPage.TAIL_PARTICLE, SubPage.FORMAT, SubPage.REPLACEMENTS)
         addPageGroup("概率与外显", SubPage.PROBABILITY, SubPage.IMAGE_CAPTION)
-        addPageGroup("过滤与会话", SubPage.SESSION_SCOPE, SubPage.FILTERS, SubPage.FLOAT_STYLE)
+        addPageGroup("过滤与会话", SubPage.SESSION_SCOPE, SubPage.FILTERS)
+        addPageGroup("聊天工具", SubPage.FLOAT_STYLE)
 
         // 分组 5：调试与系统
         page.addView(SettingsUi.sectionHeader(this, "工具与关于"), fullLp)
         val sysGroup = SettingsUi.quiGroupCard(this)
-
-        val (testNav, _) = SettingsUi.quiNavRow(this, "实时效果检测台", rightValue = "测试预览") {
-            navigateTo(SubPage.TESTER)
-        }
-        sysGroup.addView(testNav, fullLp)
-        sysGroup.addView(SettingsUi.quiIndentedDivider(this))
 
         val (reloadNav, _) = SettingsUi.quiNavRow(this, getString(R.string.reload_config_label)) {
             reloadFromDisk()
@@ -403,18 +421,22 @@ class SettingsActivity : Activity() {
                 })
                 SubPage.FORMAT -> if (current.scope == Scope.WHOLE_MESSAGE) "整条统一" else "逐句抽签"
                 SubPage.REPLACEMENTS -> if (current.replacements.isEmpty()) "未配置" else "${current.replacements.size} 条规则"
-                SubPage.PROBABILITY -> if (current.maxLength > 0) "门槛 ${current.maxLength} 字" else "全句长"
+                SubPage.PROBABILITY -> {
+                    val pool = runCatching { MathExprEvaluator.evaluate(current.probabilityExpr) }.getOrNull()
+                    val rate = if (pool == null) current.probabilityExpr else formatPercent(pool.coerceIn(0.0, 1.0) * 100) + "%"
+                    "总概率 $rate · " + if (current.maxLength > 0) "句长门槛 ${current.maxLength} 字" else "句长不限"
+                }
                 SubPage.IMAGE_CAPTION -> if (current.imageDescMode != ImageDescMode.OFF) "已开启" else "已关闭"
-                SubPage.SESSION_SCOPE -> when {
-                    current.sessionListEntryCount > 0 -> "共 ${current.sessionListEntryCount} 个会话"
-                    current.singleListMode == ListMode.WHITELIST -> "单聊白名单"
-                    else -> "单聊黑名单"
+                SubPage.SESSION_SCOPE -> {
+                    val single = if (current.singleListMode == ListMode.WHITELIST) "白名单" else "黑名单"
+                    val group = if (current.groupListMode == ListMode.WHITELIST) "白名单" else "黑名单"
+                    "单聊$single ${current.activeList(false).size} · 群聊$group ${current.activeList(true).size}"
                 }
                 SubPage.FILTERS -> {
                     val count = listOf(current.ignoreUrl, current.ignoreEmoji, current.ignoreRandomLike).count { it }
                     if (current.blockKeywords.isEmpty()) "$count 项保护" else "$count 项保护 · ${current.blockKeywords.size} 屏蔽词"
                 }
-                SubPage.FLOAT_STYLE -> "${current.floatSizeDp}dp · ${(current.floatAlpha * 100).toInt()}%"
+                SubPage.FLOAT_STYLE -> if (current.floatEnabled) "已开启 · ${current.floatSizeDp} dp" else "已关闭"
                 SubPage.HOME, SubPage.TESTER -> ""
             }
         }
@@ -422,11 +444,7 @@ class SettingsActivity : Activity() {
 
     private fun updateFloatEnabled(checked: Boolean) {
         current = current.copy(floatEnabled = checked)
-        isBindingUi = true
-        if (::homeFloatSwitch.isInitialized) homeFloatSwitch.isChecked = checked
-        if (::subFloatSwitch.isInitialized) subFloatSwitch.isChecked = checked
-        isBindingUi = false
-        persistConfig(showToast = false)
+        persistConfig()
     }
 
     // =========================================================================
@@ -475,7 +493,7 @@ class SettingsActivity : Activity() {
             if (isBindingUi) return@quiCheckGroupCard
             current = current.copy(tailParticleMode = tailModeOrder[idx])
             refreshTailParticleUi()
-            persistConfig(showToast = false)
+            persistConfig()
         }
         selectTailModeCheck = applyModeCheck
         page.addView(modeCard, fullLp)
@@ -512,7 +530,7 @@ class SettingsActivity : Activity() {
         ) {
             current = current.copy(tailParticles = KuchiguseConfig.DEFAULT_TAIL_PARTICLES)
             refreshTailParticleUi()
-            persistConfig(showToast = false)
+            persistConfig()
             Toast.makeText(this, "已恢复默认语气词表", Toast.LENGTH_SHORT).show()
         }
         maintGroup.addView(resetParticlesRow, fullLp)
@@ -541,7 +559,7 @@ class SettingsActivity : Activity() {
             tailParticlesCloud.addView(SettingsUi.chipView(this, "$p  ×", accentStyle = false) {
                 current = current.copy(tailParticles = current.tailParticles.filter { it != p })
                 refreshTailParticleUi()
-                persistConfig(showToast = false)
+                persistConfig()
             })
         }
         tailParticlesCloud.addView(SettingsUi.chipView(this, getString(R.string.tail_particle_add), accentStyle = true) {
@@ -568,7 +586,7 @@ class SettingsActivity : Activity() {
         ) { idx ->
             if (isBindingUi) return@quiCheckGroupCard
             current = current.copy(scope = if (idx == 1) Scope.WHOLE_MESSAGE else Scope.PER_SENTENCE)
-            persistConfig(showToast = false)
+            persistConfig()
         }
         selectScopeCheck = applyScope
         page.addView(scopeCard, fullLp)
@@ -583,7 +601,7 @@ class SettingsActivity : Activity() {
         ) { checked ->
             if (isBindingUi) return@quiSwitchRow
             current = current.copy(allowPrefixSuffixTogether = checked)
-            persistConfig(showToast = false)
+            persistConfig()
         }
         allowPrefixSuffixSwitch = mixSw
         mixGroup.addView(mixRow, fullLp)
@@ -612,7 +630,7 @@ class SettingsActivity : Activity() {
         ) { idx ->
             if (isBindingUi) return@quiCheckGroupCard
             current = current.copy(panguMode = panguOrder[idx])
-            persistConfig(showToast = false)
+            persistConfig()
         }
         selectPanguCheck = applyPangu
         page.addView(panguCard, fullLp)
@@ -628,7 +646,7 @@ class SettingsActivity : Activity() {
         ) { checked ->
             if (isBindingUi) return@quiSwitchRow
             current = current.copy(affixSpaceLatinLatin = checked)
-            persistConfig(showToast = false)
+            persistConfig()
         }
         affixSpaceLatinSwitch = latinSw
         punctGroup.addView(latinRow, fullLp)
@@ -642,7 +660,7 @@ class SettingsActivity : Activity() {
         ) { checked ->
             if (isBindingUi) return@quiSwitchRow
             current = current.copy(affixTailTilde = checked)
-            persistConfig(showToast = false)
+            persistConfig()
         }
         affixTailTildeSwitch = tildeSw
         punctGroup.addView(tildeRow, fullLp)
@@ -656,7 +674,7 @@ class SettingsActivity : Activity() {
         ) { checked ->
             if (isBindingUi) return@quiSwitchRow
             current = current.copy(botChinesePeriod = checked)
-            persistConfig(showToast = false)
+            persistConfig()
         }
         botChinesePeriodSwitch = botSw
         punctGroup.addView(botRow, fullLp)
@@ -670,12 +688,14 @@ class SettingsActivity : Activity() {
         ) { checked ->
             if (isBindingUi) return@quiSwitchRow
             current = current.copy(lineEndsSentence = checked)
-            persistConfig(showToast = false)
+            persistConfig()
         }
         lineEndsSentenceSwitch = lineEndSw
         punctGroup.addView(lineEndRow, fullLp)
 
         page.addView(punctGroup, fullLp)
+        page.addView(SettingsUi.groupFooterNote(this,
+            "句尾的 www、hhh、2333、.jpg、QAQ、（笑）等按装饰保留，口癖加在它们前面。例如「我喜欢你www」→「我喜欢你喵www」。"), fullLp)
         return page
     }
 
@@ -722,7 +742,7 @@ class SettingsActivity : Activity() {
 
         page.addView(SettingsUi.sectionHeader(this, "句长衰减曲线"), fullLp)
         val curveCard = SettingsUi.groupCard(this)
-        val lenRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val advanced = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; visibility = View.GONE }
 
         val leftCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         leftCol.addView(fieldTitle(getString(R.string.length_prob_label)))
@@ -737,9 +757,11 @@ class SettingsActivity : Activity() {
         )
         rightCol.addView(gradientEdit, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(4) })
 
-        lenRow.addView(leftCol, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { rightMargin = dp(6) })
-        lenRow.addView(rightCol, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { leftMargin = dp(6) })
-        curveCard.addView(lenRow, fullLp)
+        curveCard.addView(leftCol, fullLp)
+        val gradientCard = SettingsUi.groupCard(this)
+        gradientCard.addView(rightCol, fullLp)
+        advanced.addView(SettingsUi.sectionHeader(this, "句长梯度"), fullLp)
+        advanced.addView(gradientCard, fullLp)
 
         lengthCurve = LengthCurveView(this)
         curveCard.addView(lengthCurve, LinearLayout.LayoutParams(MATCH_PARENT, dp(116)).apply { topMargin = dp(10) })
@@ -764,7 +786,15 @@ class SettingsActivity : Activity() {
         lengthGateEdit.addTextChangedListener(watcher)
         gradientEdit.addTextChangedListener(watcher)
 
-        page.addView(SettingsUi.sectionHeader(this, "保底与特殊门控"), fullLp)
+        lateinit var expandButton: TextView
+        expandButton = SettingsUi.actionButton(this, getString(R.string.show_advanced), filled = false) {
+            val expand = advanced.visibility != View.VISIBLE
+            advanced.visibility = if (expand) View.VISIBLE else View.GONE
+            expandButton.setText(if (expand) R.string.hide_advanced else R.string.show_advanced)
+        }
+        page.addView(expandButton, fullLp)
+        page.addView(advanced, fullLp)
+        advanced.addView(SettingsUi.sectionHeader(this, "保底与特殊门控"), fullLp)
         val stabCard = SettingsUi.groupCard(this)
         val stabRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
 
@@ -784,8 +814,8 @@ class SettingsActivity : Activity() {
         stabRow.addView(stabCol1, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { rightMargin = dp(6) })
         stabRow.addView(stabCol2, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { leftMargin = dp(6) })
         stabCard.addView(stabRow, fullLp)
-        page.addView(stabCard, fullLp)
-        page.addView(SettingsUi.groupFooterNote(this, getString(R.string.stability_hint)), fullLp)
+        advanced.addView(stabCard, fullLp)
+        advanced.addView(SettingsUi.groupFooterNote(this, getString(R.string.stability_hint)), fullLp)
 
         val extraSwitchCard = SettingsUi.quiGroupCard(this)
         val (denseRow, denseSw) = SettingsUi.quiSwitchRow(
@@ -796,7 +826,7 @@ class SettingsActivity : Activity() {
         ) { checked ->
             if (isBindingUi) return@quiSwitchRow
             current = current.copy(lengthAutoAdjustPool = checked)
-            persistConfig(showToast = false)
+            persistConfig()
         }
         lengthAutoAdjustSwitch = denseSw
         extraSwitchCard.addView(denseRow, fullLp)
@@ -810,11 +840,11 @@ class SettingsActivity : Activity() {
         ) { checked ->
             if (isBindingUi) return@quiSwitchRow
             current = current.copy(antithesisEnabled = checked)
-            persistConfig(showToast = false)
+            persistConfig()
         }
         antithesisSwitch = antiSw
         extraSwitchCard.addView(antiRow, fullLp)
-        page.addView(extraSwitchCard, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(10) })
+        advanced.addView(extraSwitchCard, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(10) })
 
         return page
     }
@@ -838,7 +868,7 @@ class SettingsActivity : Activity() {
             if (isBindingUi) return@quiSwitchRow
             current = current.copy(imageDescMode = if (checked) ImageDescMode.MAIN else ImageDescMode.OFF)
             refreshImageDescUi()
-            persistConfig(showToast = false)
+            persistConfig()
         }
         imageDescMasterSwitch = imgMasterSw
         masterCard.addView(imgMasterRow, fullLp)
@@ -874,7 +904,7 @@ class SettingsActivity : Activity() {
                     current = current.copy(imageDescAffixes = current.imageDescAffixes + created)
                     KuchiguseEngine.resetAffixStreaks()
                     renderPublicAffixSection()
-                    persistConfig(showToast = false)
+                    persistConfig()
                 }
             },
             LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(8) },
@@ -903,7 +933,7 @@ class SettingsActivity : Activity() {
         ) { idx ->
             if (isBindingUi) return@quiCheckGroupCard
             current = current.copy(singleListMode = if (idx == 1) ListMode.WHITELIST else ListMode.BLACKLIST)
-            persistConfig(showToast = false)
+            persistConfig()
         }
         selectSingleModeCheck = applySingle
         page.addView(singleCard, fullLp)
@@ -919,7 +949,7 @@ class SettingsActivity : Activity() {
         ) { idx ->
             if (isBindingUi) return@quiCheckGroupCard
             current = current.copy(groupListMode = if (idx == 1) ListMode.WHITELIST else ListMode.BLACKLIST)
-            persistConfig(showToast = false)
+            persistConfig()
         }
         selectGroupModeCheck = applyGroup
         page.addView(groupCard, fullLp)
@@ -953,7 +983,7 @@ class SettingsActivity : Activity() {
         val (urlRow, urlSw) = SettingsUi.quiSwitchRow(this, getString(R.string.ignore_url), initial = current.ignoreUrl) { checked ->
             if (isBindingUi) return@quiSwitchRow
             current = current.copy(ignoreUrl = checked)
-            persistConfig(showToast = false)
+            persistConfig()
         }
         ignoreUrlSwitch = urlSw
         protGroup.addView(urlRow, fullLp)
@@ -962,7 +992,7 @@ class SettingsActivity : Activity() {
         val (emojiRow, emojiSw) = SettingsUi.quiSwitchRow(this, getString(R.string.ignore_emoji), initial = current.ignoreEmoji) { checked ->
             if (isBindingUi) return@quiSwitchRow
             current = current.copy(ignoreEmoji = checked)
-            persistConfig(showToast = false)
+            persistConfig()
         }
         ignoreEmojiSwitch = emojiSw
         protGroup.addView(emojiRow, fullLp)
@@ -971,7 +1001,7 @@ class SettingsActivity : Activity() {
         val (secretRow, secretSw) = SettingsUi.quiSwitchRow(this, getString(R.string.ignore_random), initial = current.ignoreRandomLike) { checked ->
             if (isBindingUi) return@quiSwitchRow
             current = current.copy(ignoreRandomLike = checked)
-            persistConfig(showToast = false)
+            persistConfig()
         }
         ignoreRandomSwitch = secretSw
         protGroup.addView(secretRow, fullLp)
@@ -1019,7 +1049,7 @@ class SettingsActivity : Activity() {
         ) { checked ->
             if (isBindingUi) return@quiSwitchRow
             current = current.copy(hideSessionNumber = checked)
-            persistConfig(showToast = false)
+            persistConfig()
         }
         hideSessionNumberSwitch = hideSw
         swCard.addView(hideRow, fullLp)
@@ -1117,7 +1147,7 @@ class SettingsActivity : Activity() {
                 if (added.isEmpty()) return@setPositiveButton
                 current = current.copy(tailParticles = (current.tailParticles + added).distinct())
                 refreshTailParticleUi()
-                persistConfig(showToast = false)
+                persistConfig()
             }
             .setNegativeButton(R.string.cancel, null)
             .show()
@@ -1143,7 +1173,7 @@ class SettingsActivity : Activity() {
             for (word in current.tailProtectedWords) {
                 chipCloud.addView(SettingsUi.chipView(this, "$word  ×") {
                     current = current.copy(tailProtectedWords = current.tailProtectedWords.filter { it != word })
-                    persistConfig(showToast = false)
+                    persistConfig()
                     refreshTailParticleUi()
                     rebuild()
                 })
@@ -1174,7 +1204,7 @@ class SettingsActivity : Activity() {
                     if (words.isEmpty()) return@actionButton
                     current = current.copy(tailProtectedWords = (current.tailProtectedWords + words).distinct())
                     pendingText = ""
-                    persistConfig(showToast = false)
+                    persistConfig()
                     refreshTailParticleUi()
                     rebuild()
                 },
@@ -1183,7 +1213,7 @@ class SettingsActivity : Activity() {
             btnRow.addView(
                 SettingsUi.actionButton(this, getString(R.string.tail_particle_reset), filled = false) {
                     current = current.copy(tailProtectedWords = KuchiguseConfig.DEFAULT_TAIL_PROTECTED_WORDS)
-                    persistConfig(showToast = false)
+                    persistConfig()
                     refreshTailParticleUi()
                     rebuild()
                 },
@@ -1222,7 +1252,7 @@ class SettingsActivity : Activity() {
                     current = current.copy(affixes = current.affixes.filterIndexed { k, _ -> k != idx })
                     KuchiguseEngine.resetAffixStreaks()
                     refreshAffixes()
-                    persistConfig(showToast = false)
+                    persistConfig()
                 },
             )
         }
@@ -1284,7 +1314,7 @@ class SettingsActivity : Activity() {
             current = current.copy(affixes = edited)
             KuchiguseEngine.resetAffixStreaks()
             refreshAffixes()
-            persistConfig(showToast = false)
+            persistConfig()
         }
     }
 
@@ -1356,7 +1386,7 @@ class SettingsActivity : Activity() {
                 setOnClickListener {
                     current = current.copy(replacements = current.replacements.filterIndexed { i, _ -> i != idx })
                     refreshReplacements()
-                    persistConfig(showToast = false)
+                    persistConfig()
                 }
             })
             replacementListCard.addView(row, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
@@ -1390,7 +1420,7 @@ class SettingsActivity : Activity() {
                 else next[target] = Replacement(from, to)
                 current = current.copy(replacements = next)
                 refreshReplacements()
-                persistConfig(showToast = false)
+                persistConfig()
             }
             .setNegativeButton(R.string.cancel, null)
             .show()
@@ -1406,7 +1436,7 @@ class SettingsActivity : Activity() {
                 val picked = modes.getOrNull(which) ?: return@setSingleChoiceItems
                 updateCaptionKind(kind) { it.copy(mode = picked) }
                 refreshImageDescUi()
-                persistConfig(showToast = false)
+                persistConfig()
                 dialog.dismiss()
             }
             .setNegativeButton(R.string.cancel, null)
@@ -1447,7 +1477,7 @@ class SettingsActivity : Activity() {
                         current = current.copy(imageDescAffixes = next)
                         KuchiguseEngine.resetAffixStreaks()
                         renderPublicAffixSection()
-                        persistConfig(showToast = false)
+                        persistConfig()
                     }
                 },
                 onDelete = {
@@ -1456,7 +1486,7 @@ class SettingsActivity : Activity() {
                     )
                     KuchiguseEngine.resetAffixStreaks()
                     renderPublicAffixSection()
-                    persistConfig(showToast = false)
+                    persistConfig()
                 },
             )
         }
@@ -1519,7 +1549,7 @@ class SettingsActivity : Activity() {
                             setPadding(dp(8), dp(4), dp(4), dp(4))
                             setOnClickListener {
                                 updateCaptionKind(kind) { c -> c.copy(bases = c.bases.filterIndexed { k, _ -> k != idx }) }
-                                persistConfig(showToast = false)
+                                persistConfig()
                                 fill()
                             }
                         })
@@ -1542,7 +1572,7 @@ class SettingsActivity : Activity() {
                         if (text.isEmpty()) return@actionButton
                         updateCaptionKind(kind) { it.copy(bases = it.bases + text) }
                         pending.remove(kind)
-                        persistConfig(showToast = false)
+                        persistConfig()
                         fill()
                     },
                     LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(6) },
@@ -1580,7 +1610,7 @@ class SettingsActivity : Activity() {
                 val next = list.toMutableList()
                 next[targetIdx] = text
                 updateCaptionKind(kind) { it.copy(bases = next) }
-                persistConfig(showToast = false)
+                persistConfig()
                 onChanged()
             }
             .setNegativeButton(R.string.cancel, null)
@@ -1725,7 +1755,6 @@ class SettingsActivity : Activity() {
             when (page) {
                 SubPage.HOME -> {
                     homeEnableSwitch.isChecked = current.enabled
-                    homeFloatSwitch.isChecked = current.floatEnabled
                     refreshHomeSummaries()
                 }
                 SubPage.AFFIXES -> refreshAffixes()
@@ -1812,32 +1841,93 @@ class SettingsActivity : Activity() {
         }
     }
 
-    private fun saveExplicitly() {
-        collectTextFieldsIntoCurrent()
-        persistConfig(showToast = true)
+    private fun pageTextInputs(page: SubPage): List<EditText> = when (page) {
+        SubPage.FORMAT -> listOf(affixRepeatPenaltyEdit)
+        SubPage.PROBABILITY -> listOf(probabilityEdit, lengthGateEdit, gradientEdit, stabilityEdit, stabilityMinGuaranteedEdit)
+        SubPage.FILTERS -> listOf(blockKeywordsEdit)
+        SubPage.FLOAT_STYLE -> listOf(floatSizeEdit, floatAlphaEdit)
+        else -> emptyList()
     }
 
-    private fun persistConfig(showToast: Boolean) {
-        if (!showToast && current == saved) return
-        val disk = ConfigBridge.load(ConfigBridge.appFile(this))
-        val merged = when (disk) {
-            is ConfigBridge.Load.Ok -> current.withSessionListsFrom(disk.cfg)
-            ConfigBridge.Load.Missing -> current.withSessionListsFrom(KuchiguseConfig.DEFAULT)
-            is ConfigBridge.Load.Unreadable -> null
+    private fun watchTextInputs(page: SubPage) {
+        val watcher = object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+            override fun afterTextChanged(s: Editable?) {
+                if (isBindingUi) return
+                saveHandler.removeCallbacks(saveTask)
+                saveHandler.removeCallbacks(hideSaveStatus)
+                showSaveStatus("待保存", failed = false)
+                saveHandler.postDelayed(saveTask, 600)
+            }
         }
-        val ok = if (merged != null && ConfigBridge.writeFromApp(this, merged)) {
+        pageTextInputs(page).forEach { it.addTextChangedListener(watcher) }
+    }
+
+    private fun validateTextFields(): Boolean {
+        var valid = true
+        for (input in pageTextInputs(activeScreen)) {
+            val text = input.text.toString().trim()
+            val numeric = input.inputType and InputType.TYPE_MASK_CLASS == InputType.TYPE_CLASS_NUMBER
+            val accepted = when {
+                ::probabilityEdit.isInitialized && input === probabilityEdit ->
+                    runCatching { MathExprEvaluator.evaluate(text.ifEmpty { "1" }) }.isSuccess
+                !numeric -> true
+                input.inputType and InputType.TYPE_NUMBER_FLAG_DECIMAL == 0 ->
+                    text.toIntOrNull()?.let { it >= 0 } == true
+                else -> text.toDoubleOrNull()?.let { it.isFinite() && it >= 0 } == true
+            }
+            input.error = if (accepted) null else "请输入有效的数值或算式"
+            if (!accepted) valid = false
+        }
+        return valid
+    }
+
+    private fun showSaveStatus(text: String, failed: Boolean) {
+        saveStatusRow.visibility = View.VISIBLE
+        saveStatusText.text = text
+        saveStatusText.setTextColor(col(if (failed) R.color.danger else R.color.text_secondary))
+        retrySaveButton.visibility = if (failed) View.VISIBLE else View.GONE
+    }
+
+    private fun persistConfig(): Boolean {
+        saveHandler.removeCallbacks(saveTask)
+        if (!validateTextFields()) {
+            saveHandler.removeCallbacks(hideSaveStatus)
+            showSaveStatus("请检查输入后重试", failed = true)
+            return false
+        }
+        collectTextFieldsIntoCurrent()
+        if (current == saved) {
+            if (saveStatusRow.visibility == View.VISIBLE && saveStatusText.text != "已保存") {
+                showSaveStatus("已保存", failed = false)
+                saveHandler.postDelayed(hideSaveStatus, 1800)
+            }
+            return true
+        }
+        val ok = runCatching {
+            val disk = ConfigBridge.load(ConfigBridge.appFile(this))
+            val merged = when (disk) {
+                is ConfigBridge.Load.Ok -> current.withSessionListsFrom(disk.cfg)
+                ConfigBridge.Load.Missing -> current.withSessionListsFrom(KuchiguseConfig.DEFAULT)
+                is ConfigBridge.Load.Unreadable -> return@runCatching false
+            }
+            if (!ConfigBridge.writeFromApp(this, merged)) return@runCatching false
             current = merged
             saved = merged
             configWarning?.visibility = View.GONE
             true
-        } else false
-        if (showToast || !ok) {
-            Toast.makeText(
-                this,
-                if (ok) R.string.saved_toast else R.string.save_failed_toast,
-                if (ok) Toast.LENGTH_SHORT else Toast.LENGTH_LONG,
-            ).show()
+        }.getOrElse {
+            Log.w(LOGTAG, "save failed", it)
+            false
         }
+        saveHandler.removeCallbacks(hideSaveStatus)
+        showSaveStatus(if (ok) "已保存" else "保存失败", failed = !ok)
+        if (ok) {
+            refreshHomeSummaries()
+            saveHandler.postDelayed(hideSaveStatus, 1800)
+        }
+        return ok
     }
 
     private fun reloadFromDisk() {
@@ -1858,6 +1948,9 @@ class SettingsActivity : Activity() {
     }
 
     private fun displaySavedConfig(cfg: KuchiguseConfig) {
+        saveHandler.removeCallbacks(saveTask)
+        saveHandler.removeCallbacks(hideSaveStatus)
+        saveStatusRow.visibility = View.GONE
         current = cfg
         saved = cfg
         configWarning?.visibility = View.GONE

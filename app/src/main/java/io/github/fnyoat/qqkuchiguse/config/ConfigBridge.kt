@@ -6,6 +6,7 @@
 package io.github.fnyoat.qqkuchiguse.config
 
 import android.content.Context
+import android.system.Os
 import android.util.Log
 import java.io.File
 
@@ -113,7 +114,7 @@ object ConfigBridge {
             val tmp = File.createTempFile("cfg-", ".tmp", file.absoluteFile.parentFile)
             try {
                 tmp.writeText(cfg.toJson())
-                check(tmp.renameTo(file)) { "Could not replace ${file.name}" }
+                Os.rename(tmp.absolutePath, file.absolutePath)
             } catch (failure: Throwable) {
                 tmp.delete()
                 throw failure

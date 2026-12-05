@@ -30,8 +30,8 @@
     <string name="scope_sentence">逐句独立抽签</string>
     <string name="scope_whole">整条统一抽签</string>
 
-    <string name="probability_pool_label">总概率池表达式</string>
-    <string name="probability_pool_hint">支持 0~1 小数或四则运算与 rand（如 0.8）。工整对仗句可绕过此门槛。</string>
+    <string name="probability_pool_label">总概率</string>
+    <string name="probability_pool_hint">支持 0~1 小数、百分比或四则运算，例如 0.8、80%。对仗规则可在详细设置中调整。</string>
     <string name="length_prob_label">句长满概率门槛（0 关闭）</string>
     <string name="length_prob_hint">达到该字数的句子长度概率为 100%，更短句子按梯度平滑缩放。</string>
     <string name="length_gradient_label">句长衰减梯度</string>
