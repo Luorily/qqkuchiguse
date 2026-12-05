@@ -107,7 +107,7 @@ jobs:
           ---
           ### 安装包说明
           - **\`qqkuchiguse-${TAG}-modern-release.apk\`（推荐）**：适用于 Android 8.0+ 及支持 \`libxposed API 101\` 的现代 LSPosed 框架。
-          - **\`qqkuchiguse-${TAG}-legacy-release.apk\`（兼容）**：适用于 Android 7.0+ 及经典 \`Xposed API 82\` 环境。
+          - **\`qqkuchiguse-${TAG}-legacy-release.apk\`（兼容）**：适用于 Android 6.0+ 及经典 \`Xposed API 82\` 环境。
           - 校验值详见附件 \`SHA256SUMS.txt\`。
           EOF
 

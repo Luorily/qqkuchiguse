@@ -14,7 +14,7 @@
 [![Release](https://img.shields.io/github/v/release/Luorily/qqkuchiguse)](https://github.com/Luorily/qqkuchiguse/releases)
 [![License: MPL-2.0](https://img.shields.io/badge/License-MPL--2.0-blue.svg)](LICENSE)
 [![Xposed API 82+ / 101](https://img.shields.io/badge/Xposed-API%2082%2B%20%7C%20libxposed%20101-blue.svg)](https://github.com/libxposed/api)
-[![Android 7.0+](https://img.shields.io/badge/Android-7.0%2B-3DDC84.svg)](https://developer.android.com/about/versions/7-0)
+[![Android 6.0+](https://img.shields.io/badge/Android-6.0%2B-3DDC84.svg)](https://developer.android.com/about/versions/marshmallow)
 
 </div>
 
@@ -66,6 +66,37 @@
 - **顶栏、开关与按钮全同步宿主主题**：自动读取当前 QQ 装扮与多彩简洁模式配色（薄荷青、经典蓝、樱花粉、星空紫、纯白简洁、暗夜深色通通自适应），不仅顶栏高度与「消息通知 / 通用」分毫不差，**胶囊开关、单选对勾 `✓`、操作按钮、标签云与概率曲线**也会自动变成同款主题色！
 - **清爽二级菜单**：无描边白底圆角分组卡 + 缩进细分割线，改完自动原子落盘生效，**不用反复杀后台重启 QQ**。
 
+从 **v1.2.0** 开始，常用设置也更容易找到了喵。
+
+| 入口 | 可以做什么 |
+| :--- | :--- |
+| **试一句** | 位于模块总开关下方。输入文字或点选示例，查看口癖高亮与命中率，支持直接测试 `www`、`hhh`、`.jpg` 等句尾写法。 |
+| **出现频率** | 首页显示总概率和句长门槛。进入后调整总概率、查看句长曲线，展开详细设置可调整梯度、保底和对仗规则。 |
+| **会话黑白名单** | 首页分别显示单聊和群聊当前生效的名单类型与数量，进入管理页可查看四份完整名单。 |
+| **聊天悬浮球** | 在同一页调整开关、尺寸、不透明度和号码隐私，首页显示开启状态与尺寸。 |
+
+输入框停止输入约 **0.6 秒**后自动保存，返回或离开页面时也会保存。成功时短暂显示「已保存」，写入失败时提供「重试」，无效数值会在输入框中提示。
+
+二级页面在首次进入时创建，相同配置会跳过磁盘写入。句长曲线按图表宽度限制采样量，较大的门槛值也能正常绘制。
+
+---
+
+### 4. 😸 保留二次元句尾，让猫叫落在尾巴前面
+
+`www`、`QAQ`、`（确信）`、`.jpg` 这些聊天尾巴会和标点、Emoji 一起保留在句末，抽中后缀口癖时，把「喵」加在它们前面。
+
+| 句尾风格 | 常见写法 | 发出效果示例 |
+| :--- | :--- | :--- |
+| **笑声** | 至少连续两个 `w` 或 `h`，支持大小写及全角形式。`233` 后可继续追加 `3` | `我喜欢你www` → `我喜欢你喵www`<br>`我喜欢你hhh` → `我喜欢你喵hhh` |
+| **文字表情与颜文字** | `orz`、`OTL`、`QAQ`、`QwQ`、`OwO`、`XD`、`^_^`、`T_T`、`>_<` 等 | `我喜欢你QAQ` → `我喜欢你喵QAQ` |
+| **括号吐槽** | `（笑）`、`（确信）`、`（雾）`、`（逃）`、`（被打）`、`（狗头）` 等，支持中英文括号及常见省略右括号的写法 | `好开心（确信）！` → `好开心喵（确信）！` |
+| **扩展名风格** | `.jpg`、`.jpeg`、`.png`、`.gif`、`.webp`、`.bmp`、`.mp4`、`.avi` | `我喜欢你.jpg` → `我喜欢你喵.jpg` |
+| **混合句尾** | 文字尾巴、标点、Emoji 连用 | `今天好www.jpg` → `今天好喵www.jpg`<br>`今天好😂www` → `今天好喵😂www` |
+
+以上示例以消息通过会话、屏蔽词及概率规则，并抽中后缀「喵」为前提。语气词规则同样适用，例如「替换为口癖」模式下，`好呀www` 会变成 `好喵www`。
+
+纯装饰消息如 `www`、`QAQ`、`（笑）` 会原样保留。识别会检查英文单词、网址、路径与数字边界，句尾风格按内置词表匹配。完整写法可查看 [句尾识别词表](app/src/main/java/io/github/fnyoat/qqkuchiguse/engine/TailDecorations.kt)。
+
 ---
 
 ## 🧰 全套「文化挪用」武器库
@@ -78,7 +109,7 @@
 - **🖼️ 连发表情包都在偷偷喵（外显改写）**：把消息列表预览里的 `[图片]`、`[动画表情]` 悄悄改成 **`[图片喵]`**、**`[猫猫祟祟探头]`**，而你自己手打的图文说明绝不覆盖。
 - **🧑‍🏫 导师/老板面前一秒装回人类（独立黑白名单）**：单聊、群聊各自独立配置白名单或黑名单！工作群、相亲相爱一家人拉进黑名单，水群放进白名单，社会性死亡风险降为零。
 - **🔒 链接与口令防咬坏**：自动识别句中的网址 URL、API Key、Token 与长串验证码，猫爪绝不碰坏正事链接。
-- **🧪 实时效果试衣间（检测台）**：设置页内置实时检测台，点一下示例句子就能高亮预览哪句会喵、命中率多少，还不消耗真实发送计数。
+- **🧪 实时效果试衣间（试一句）**：模块总开关下方即可进入，点一下示例句子就能高亮预览哪句会喵、命中率多少。预览与发送共用抽签和排版规则，支持反复测试。
 
 ---
 
@@ -89,7 +120,9 @@
 | 口味选择 | 安装包名称 | 系统要求 | 适用框架 |
 | :--- | :--- | :--- | :--- |
 | **Modern（推荐）** | `*-modern-release.apk` | Android 8.0+ (API 26+) | 支持现代 `libxposed API 101` 的 LSPosed 框架 |
-| **Legacy（兼容）** | `*-legacy-release.apk` | Android 7.0+ (API 23+) | 经典 `Xposed API 82` 框架及老机型兼容环境 |
+| **Legacy（兼容）** | `*-legacy-release.apk` | Android 6.0+ (API 23+) | 经典 `Xposed API 82` 框架及老机型兼容环境 |
+
+每个正式 Release 同时提供 Modern、Legacy 两个 APK 和 `SHA256SUMS.txt` 校验文件，按设备上的框架选择对应安装包。
 
 ### 四步变猫
 1. 安装 APK，打开 **LSPosed 管理器** →「模块」→ 启用 **qqkuchiguse**。
@@ -128,7 +161,7 @@ val meow2: String = KuchiguseCore.processTextOfContact("今晚去网吧！", con
 需要 JDK 21 与 Android SDK 36：
 
 ```bash
-./gradlew :app:testLegacyDebugUnitTest :app:assembleLegacyRelease :app:assembleModernRelease
+./gradlew :app:testLegacyDebugUnitTest :app:testModernDebugUnitTest :app:assembleLegacyRelease :app:assembleModernRelease
 ```
 
 ---

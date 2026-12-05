@@ -34,7 +34,7 @@ android {
         // 拼出对外的 release tag，形如 100-1.0；任何额外字符都会让它建不出 tag，
         // 表现为 release 被 bot 反复打成 draft。
         // About 面板会把 versionName 和 versionCode 一起显示出来。
-        versionName = "1.1.2"
+        versionName = "1.2.0"
     }
 
     // BuildConfig 里要带 versionName：关于页在 QQ 进程里读不到模块的 PackageInfo
