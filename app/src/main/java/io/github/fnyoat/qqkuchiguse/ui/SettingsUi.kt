@@ -34,6 +34,7 @@ import android.widget.LinearLayout
 import android.widget.Switch
 import android.widget.TextView
 import io.github.fnyoat.qqkuchiguse.R
+import io.github.fnyoat.qqkuchiguse.SettingsActivity
 import io.github.fnyoat.qqkuchiguse.config.ConfigBridge
 import kotlin.math.roundToInt
 
@@ -234,11 +235,32 @@ object SettingsUi {
     fun isNight(ctx: Context): Boolean =
         (ctx.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
 
+    private fun themeOverride(ctx: Context): Int =
+        (ctx as? SettingsActivity)?.themeOverride ?: ConfigBridge.getCachedOrDefault().themeColor
+
+    internal fun foregroundOn(color: Int): Int =
+        if (299 * Color.red(color) + 587 * Color.green(color) + 114 * Color.blue(color) > 154000)
+            0xFF17171B.toInt() else Color.WHITE
+
+    /** 极浅的色值在白底上、极深的色值在夜间需要适当调整，顶栏仍使用原色。 */
+    internal fun customAccent(color: Int, night: Boolean): Int {
+        val luma = (299 * Color.red(color) + 587 * Color.green(color) + 114 * Color.blue(color)) / 1000
+        val alpha = when {
+            night && luma < 165 -> (165 - luma) / (255f - luma)
+            !night && luma > 126 -> (luma - 126) / luma.toFloat()
+            else -> return color
+        }
+        fun adjust(channel: Int) = (channel * (1f - alpha) + (if (night) 255 else 0) * alpha).roundToInt()
+        return Color.rgb(adjust(Color.red(color)), adjust(Color.green(color)), adjust(Color.blue(color)))
+    }
+
     /**
      * 动态解析宿主 QQ 当前主题（含简洁模式薄荷青、经典蓝、浅粉、星空紫及夜间模式）的主操作强调色。
      * 供开关（Switch）、单选对勾（✓）、主按钮、选中标签与概率曲线统一调用，告别写死蓝色。
      */
     fun accentColor(ctx: Context): Int {
+        val custom = themeOverride(ctx)
+        if (custom != 0) return customAccent(custom, isNight(ctx))
         val fallback = color(ctx, R.color.accent)
         if (ctx.packageName != ConfigBridge.HOST_PACKAGE) return fallback
 
@@ -430,6 +452,11 @@ object SettingsUi {
     )
 
     private fun resolveHostHeaderStyle(ctx: Context, night: Boolean): HostHeaderStyle {
+        val custom = themeOverride(ctx)
+        if (custom != 0) {
+            val foreground = foregroundOn(custom)
+            return HostHeaderStyle(null, custom, foreground, foreground != Color.WHITE)
+        }
         val fallbackBg = if (night) 0xFF1C1C1E.toInt() else 0xFFFFFFFF.toInt()
         val fallbackFg = if (night) 0xFFF0F0F2.toInt() else 0xFF1A1A1A.toInt()
 
@@ -877,7 +904,7 @@ object SettingsUi {
         }
         val fgColor = when {
             danger -> color(ctx, R.color.danger)
-            filled -> Color.WHITE
+            filled -> foregroundOn(brand)
             else -> brand
         }
         return TextView(ctx).apply {

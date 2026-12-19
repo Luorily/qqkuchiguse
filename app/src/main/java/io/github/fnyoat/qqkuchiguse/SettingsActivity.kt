@@ -48,9 +48,14 @@ import io.github.fnyoat.qqkuchiguse.config.Replacement
 import io.github.fnyoat.qqkuchiguse.config.Scope
 import io.github.fnyoat.qqkuchiguse.config.TailParticleMode
 import io.github.fnyoat.qqkuchiguse.engine.KuchiguseEngine
+import io.github.fnyoat.qqkuchiguse.hook.KuchiguseCore
+import io.github.fnyoat.qqkuchiguse.hook.QqHostStartup
 import io.github.fnyoat.qqkuchiguse.ui.FlowLayout
+import io.github.fnyoat.qqkuchiguse.ui.KaomojiSettings
 import io.github.fnyoat.qqkuchiguse.ui.QqKuchiguseIconDrawable
 import io.github.fnyoat.qqkuchiguse.ui.SettingsUi
+import io.github.fnyoat.qqkuchiguse.ui.StatisticsSettings
+import io.github.fnyoat.qqkuchiguse.ui.ThemePicker
 import io.github.fnyoat.qqkuchiguse.util.MathExprEvaluator
 import java.util.Locale
 
@@ -66,6 +71,7 @@ class SettingsActivity : Activity() {
         HOME("口癖设置"),
         AFFIXES("前后缀口癖词表"),
         TAIL_PARTICLE("句末语气词处理"),
+        KAOMOJI("句尾颜文字"),
         FORMAT("抽签范围与排版"),
         REPLACEMENTS("正文词语替换"),
         PROBABILITY("出现频率"),
@@ -73,6 +79,7 @@ class SettingsActivity : Activity() {
         SESSION_SCOPE("会话黑白名单"),
         FILTERS("内容安全与屏蔽词"),
         FLOAT_STYLE("聊天悬浮球"),
+        STATISTICS("猫叫统计"),
         TESTER("试一句"),
     }
 
@@ -80,6 +87,10 @@ class SettingsActivity : Activity() {
         const val LOGTAG = "KuchiguseSettings"
 
         val QUICK_SAMPLES = listOf(
+            "好开心！",
+            "忙完了，晚安！",
+            "刚吃完饭，正在下楼。马上就到！！",
+            "@猫猫 /签到",
             "你在干嘛呢？好累啊~",
             "今晚去网吧！你在干嘛？",
             "今天天气真不错，出去散步吧！",
@@ -94,6 +105,9 @@ class SettingsActivity : Activity() {
 
     private lateinit var current: KuchiguseConfig
     private lateinit var saved: KuchiguseConfig
+    internal val themeOverride: Int get() = current.themeColor
+    private lateinit var themeSummary: TextView
+    private lateinit var statisticsSettings: StatisticsSettings
     private var configWarning: View? = null
     private var isBindingUi = false
     private var resumedOnce = false
@@ -124,6 +138,7 @@ class SettingsActivity : Activity() {
     private lateinit var tailParticlesCloud: FlowLayout
     private lateinit var tailProtectedRightTv: TextView
 
+    private lateinit var kaomojiSettings: KaomojiSettings
     private lateinit var selectScopeCheck: (Int) -> Unit
     private lateinit var allowPrefixSuffixSwitch: Switch
     private lateinit var affixRepeatPenaltyEdit: EditText
@@ -131,6 +146,7 @@ class SettingsActivity : Activity() {
     private lateinit var affixSpaceLatinSwitch: Switch
     private lateinit var affixTailTildeSwitch: Switch
     private lateinit var botChinesePeriodSwitch: Switch
+    private lateinit var botPeriodEdit: EditText
     private lateinit var lineEndsSentenceSwitch: Switch
 
     private lateinit var replacementListCard: LinearLayout
@@ -146,6 +162,7 @@ class SettingsActivity : Activity() {
     private lateinit var antithesisSwitch: Switch
 
     private lateinit var imageDescMasterSwitch: Switch
+    private lateinit var imageDescIgnoreScopeSwitch: Switch
     private lateinit var imageDescDetailBox: LinearLayout
     private val captionKindValueTvs = mutableMapOf<CaptionKind, TextView>()
     private lateinit var imageDescPublicCard: LinearLayout
@@ -156,6 +173,10 @@ class SettingsActivity : Activity() {
     private lateinit var sessionListsCountTv: TextView
 
     private lateinit var ignoreUrlSwitch: Switch
+    private lateinit var ignoreIpv4Switch: Switch
+    private lateinit var commandIgnoreSwitch: Switch
+    private lateinit var chineseOnlySwitch: Switch
+    private lateinit var suffixBlockKeywordsEdit: EditText
     private lateinit var ignoreEmojiSwitch: Switch
     private lateinit var ignoreRandomSwitch: Switch
     private lateinit var blockKeywordsEdit: EditText
@@ -302,6 +323,10 @@ class SettingsActivity : Activity() {
             SubPage.HOME -> buildHomePage()
             SubPage.AFFIXES -> buildAffixesSubPage()
             SubPage.TAIL_PARTICLE -> buildTailParticleSubPage()
+            SubPage.KAOMOJI -> KaomojiSettings(this, { current }) {
+                current = it
+                persistConfig()
+            }.also { kaomojiSettings = it }.view
             SubPage.FORMAT -> buildFormatSubPage()
             SubPage.REPLACEMENTS -> buildReplacementsSubPage()
             SubPage.PROBABILITY -> buildProbabilitySubPage()
@@ -309,6 +334,10 @@ class SettingsActivity : Activity() {
             SubPage.SESSION_SCOPE -> buildSessionScopeSubPage()
             SubPage.FILTERS -> buildFiltersSubPage()
             SubPage.FLOAT_STYLE -> buildFloatStyleSubPage()
+            SubPage.STATISTICS -> StatisticsSettings(this, { current }) {
+                current = it
+                persistConfig()
+            }.also { statisticsSettings = it }.view
             SubPage.TESTER -> buildTesterSubPage()
         }
         bindPage(page)
@@ -324,6 +353,8 @@ class SettingsActivity : Activity() {
 
         screenViews.getValue(activeScreen).visibility = View.GONE
         activeScreen = target
+        if (target == SubPage.STATISTICS && target in screenViews) statisticsSettings.refresh()
+        if (target == SubPage.TESTER && testerActive) cancelTester()
         pageView(target).visibility = View.VISIBLE
         topBar.titleView.text = target.title
 
@@ -379,14 +410,25 @@ class SettingsActivity : Activity() {
             page.addView(group, fullLp)
         }
 
-        addPageGroup("改写规则", SubPage.AFFIXES, SubPage.TAIL_PARTICLE, SubPage.FORMAT, SubPage.REPLACEMENTS)
+        addPageGroup("改写规则", SubPage.AFFIXES, SubPage.TAIL_PARTICLE, SubPage.KAOMOJI, SubPage.FORMAT, SubPage.REPLACEMENTS)
         addPageGroup("概率与外显", SubPage.PROBABILITY, SubPage.IMAGE_CAPTION)
         addPageGroup("过滤与会话", SubPage.SESSION_SCOPE, SubPage.FILTERS)
-        addPageGroup("聊天工具", SubPage.FLOAT_STYLE)
+        addPageGroup("聊天工具", SubPage.FLOAT_STYLE, SubPage.STATISTICS)
 
         // 分组 5：调试与系统
         page.addView(SettingsUi.sectionHeader(this, "工具与关于"), fullLp)
         val sysGroup = SettingsUi.quiGroupCard(this)
+        val (themeRow, themeValue) = SettingsUi.quiNavRow(this, "主题配色") {
+            ThemePicker.show(this, current.themeColor) { color ->
+                if (color != current.themeColor) {
+                    current = current.copy(themeColor = color)
+                    persistConfig()
+                }
+            }
+        }
+        themeSummary = themeValue
+        sysGroup.addView(themeRow, fullLp)
+        sysGroup.addView(SettingsUi.quiIndentedDivider(this))
 
         val (reloadNav, _) = SettingsUi.quiNavRow(this, getString(R.string.reload_config_label)) {
             reloadFromDisk()
@@ -411,6 +453,7 @@ class SettingsActivity : Activity() {
     }
 
     private fun refreshHomeSummaries() {
+        themeSummary.text = ThemePicker.label(current.themeColor)
         for ((page, summary) in homeSummaries) {
             summary.text = when (page) {
                 SubPage.AFFIXES -> if (current.affixes.isEmpty()) "未配置" else "${current.affixes.size} 条口癖"
@@ -419,7 +462,16 @@ class SettingsActivity : Activity() {
                     TailParticleMode.REPLACE -> R.string.tail_mode_replace
                     TailParticleMode.OFF -> R.string.tail_mode_off
                 })
-                SubPage.FORMAT -> if (current.scope == Scope.WHOLE_MESSAGE) "整条统一" else "逐句抽签"
+                SubPage.KAOMOJI -> when {
+                    !current.kaomojiEnabled -> "已关闭"
+                    current.kaomojiList.isEmpty() -> "表情库为空"
+                    else -> "${current.kaomojiProbability}% · ${current.kaomojiList.size} 个"
+                }
+                SubPage.FORMAT -> when (current.scope) {
+                    Scope.PER_SENTENCE -> "逐句抽签"
+                    Scope.WHOLE_MESSAGE -> "整条统一"
+                    Scope.LAST_SENTENCE -> "只改最后一句"
+                }
                 SubPage.REPLACEMENTS -> if (current.replacements.isEmpty()) "未配置" else "${current.replacements.size} 条规则"
                 SubPage.PROBABILITY -> {
                     val pool = runCatching { MathExprEvaluator.evaluate(current.probabilityExpr) }.getOrNull()
@@ -433,10 +485,12 @@ class SettingsActivity : Activity() {
                     "单聊$single ${current.activeList(false).size} · 群聊$group ${current.activeList(true).size}"
                 }
                 SubPage.FILTERS -> {
-                    val count = listOf(current.ignoreUrl, current.ignoreEmoji, current.ignoreRandomLike).count { it }
+                    val count = listOf(current.ignoreUrl, current.ignoreIpv4, current.commandIgnore,
+                        current.strongIgnoreChineseOnly, current.ignoreEmoji, current.ignoreRandomLike).count { it }
                     if (current.blockKeywords.isEmpty()) "$count 项保护" else "$count 项保护 · ${current.blockKeywords.size} 屏蔽词"
                 }
                 SubPage.FLOAT_STYLE -> if (current.floatEnabled) "已开启 · ${current.floatSizeDp} dp" else "已关闭"
+                SubPage.STATISTICS -> if (current.statisticsEnabled) "已开启" else "已关闭"
                 SubPage.HOME, SubPage.TESTER -> ""
             }
         }
@@ -581,11 +635,12 @@ class SettingsActivity : Activity() {
             items = listOf(
                 getString(R.string.scope_sentence) to "每句话独立随机抽取一条口癖",
                 getString(R.string.scope_whole) to "整条消息抽一次，所有命中分句共用同一个口癖",
+                "只改最后一句" to "只在收尾时加一次口癖，前面的分句保持原样",
             ),
-            initialIndex = if (current.scope == Scope.WHOLE_MESSAGE) 1 else 0,
+            initialIndex = current.scope.ordinal,
         ) { idx ->
             if (isBindingUi) return@quiCheckGroupCard
-            current = current.copy(scope = if (idx == 1) Scope.WHOLE_MESSAGE else Scope.PER_SENTENCE)
+            current = current.copy(scope = Scope.entries[idx])
             persistConfig()
         }
         selectScopeCheck = applyScope
@@ -694,6 +749,11 @@ class SettingsActivity : Activity() {
         punctGroup.addView(lineEndRow, fullLp)
 
         page.addView(punctGroup, fullLp)
+        page.addView(SettingsUi.groupCard(this).apply {
+            addView(fieldTitle("自动补的句末符号"))
+            botPeriodEdit = SettingsUi.styledInput(this@SettingsActivity, hintText = "留空补「。」")
+            addView(botPeriodEdit, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(6) })
+        }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(10) })
         page.addView(SettingsUi.groupFooterNote(this,
             "句尾的 www、hhh、2333、.jpg、QAQ、（笑）等按装饰保留，口癖加在它们前面。例如「我喜欢你www」→「我喜欢你喵www」。"), fullLp)
         return page
@@ -875,6 +935,17 @@ class SettingsActivity : Activity() {
         page.addView(masterCard, fullLp)
 
         imageDescDetailBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        imageDescDetailBox.addView(SettingsUi.sectionHeader(this, "会话范围"), fullLp)
+        val (scopeRow, scopeSwitch) = SettingsUi.quiSwitchRow(
+            this, "外显不受会话名单限制", "开启后，黑名单和白名单外的图片与表情描述也会改写。正文仍遵守名单。",
+            initial = current.imageDescIgnoreScope,
+        ) { checked ->
+            if (isBindingUi) return@quiSwitchRow
+            current = current.copy(imageDescIgnoreScope = checked)
+            persistConfig()
+        }
+        imageDescIgnoreScopeSwitch = scopeSwitch
+        imageDescDetailBox.addView(SettingsUi.quiGroupCard(this).apply { addView(scopeRow) }, fullLp)
         imageDescDetailBox.addView(SettingsUi.sectionHeader(this, "各类型外显策略"), fullLp)
         val kindGroup = SettingsUi.quiGroupCard(this)
         CaptionKind.entries.forEachIndexed { idx, kind ->
@@ -980,31 +1051,28 @@ class SettingsActivity : Activity() {
         page.addView(SettingsUi.sectionHeader(this, getString(R.string.ignore_section)), fullLp)
         val protGroup = SettingsUi.quiGroupCard(this)
 
-        val (urlRow, urlSw) = SettingsUi.quiSwitchRow(this, getString(R.string.ignore_url), initial = current.ignoreUrl) { checked ->
-            if (isBindingUi) return@quiSwitchRow
-            current = current.copy(ignoreUrl = checked)
-            persistConfig()
+        fun addRule(title: String, hint: String? = null, update: (Boolean) -> KuchiguseConfig): Switch {
+            if (protGroup.childCount > 0) protGroup.addView(SettingsUi.quiIndentedDivider(this))
+            val (row, toggle) = SettingsUi.quiSwitchRow(this, title, hint) { checked ->
+                if (isBindingUi) return@quiSwitchRow
+                current = update(checked)
+                persistConfig()
+            }
+            protGroup.addView(row, fullLp)
+            return toggle
         }
-        ignoreUrlSwitch = urlSw
-        protGroup.addView(urlRow, fullLp)
-        protGroup.addView(SettingsUi.quiIndentedDivider(this))
-
-        val (emojiRow, emojiSw) = SettingsUi.quiSwitchRow(this, getString(R.string.ignore_emoji), initial = current.ignoreEmoji) { checked ->
-            if (isBindingUi) return@quiSwitchRow
-            current = current.copy(ignoreEmoji = checked)
-            persistConfig()
+        commandIgnoreSwitch = addRule("跳过 @ 命令", "例如 @猫猫 /签到、@/help，整条消息保持原样") {
+            current.copy(commandIgnore = it)
         }
-        ignoreEmojiSwitch = emojiSw
-        protGroup.addView(emojiRow, fullLp)
-        protGroup.addView(SettingsUi.quiIndentedDivider(this))
-
-        val (secretRow, secretSw) = SettingsUi.quiSwitchRow(this, getString(R.string.ignore_random), initial = current.ignoreRandomLike) { checked ->
-            if (isBindingUi) return@quiSwitchRow
-            current = current.copy(ignoreRandomLike = checked)
-            persistConfig()
+        chineseOnlySwitch = addRule("只处理含汉字的分句", "跳过纯英文、纯数字等不含汉字的分句") {
+            current.copy(strongIgnoreChineseOnly = it)
         }
-        ignoreRandomSwitch = secretSw
-        protGroup.addView(secretRow, fullLp)
+        ignoreUrlSwitch = addRule(getString(R.string.ignore_url)) { current.copy(ignoreUrl = it) }
+        ignoreIpv4Switch = addRule("保护 IPv4 地址", "四段数字是版本号时，可以单独关闭这一项") {
+            current.copy(ignoreIpv4 = it)
+        }
+        ignoreEmojiSwitch = addRule(getString(R.string.ignore_emoji)) { current.copy(ignoreEmoji = it) }
+        ignoreRandomSwitch = addRule(getString(R.string.ignore_random)) { current.copy(ignoreRandomLike = it) }
         page.addView(protGroup, fullLp)
         page.addView(SettingsUi.groupFooterNote(this, getString(R.string.ignore_note)), fullLp)
 
@@ -1014,6 +1082,10 @@ class SettingsActivity : Activity() {
         blockCard.addView(blockKeywordsEdit, fullLp)
         page.addView(blockCard, fullLp)
         page.addView(SettingsUi.groupFooterNote(this, getString(R.string.block_hint)), fullLp)
+        page.addView(SettingsUi.sectionHeader(this, "后缀禁用关键词"), fullLp)
+        suffixBlockKeywordsEdit = SettingsUi.styledInput(this, singleLine = false, hintText = "每行一个，例如「收到」")
+        page.addView(SettingsUi.groupCard(this).apply { addView(suffixBlockKeywordsEdit, fullLp) }, fullLp)
+        page.addView(SettingsUi.groupFooterNote(this, "分句以这些词结尾时不加后缀和颜文字，前缀仍可使用。判断时会略过尾部标点和表情。"), fullLp)
         return page
     }
 
@@ -1673,6 +1745,10 @@ class SettingsActivity : Activity() {
                 ss.append(lead)
                 val start = ss.length
                 ss.append(body)
+                val face = p.kaomoji
+                if (face != null && body.endsWith(face)) {
+                    ss.setSpan(ForegroundColorSpan(highlight), ss.length - face.length, ss.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                }
                 val affixText = p.affix?.text.orEmpty()
                 if (affixText.isNotEmpty()) {
                     val affixStart: Int
@@ -1681,7 +1757,8 @@ class SettingsActivity : Activity() {
                         affixStart = start
                         affixEnd = start + affixText.length
                     } else {
-                        val (core, _) = engine.stripTrailingDecor(body)
+                        val withoutFace = if (face == null) body else body.removeSuffix(" $face")
+                        val (core, _) = engine.stripTrailingDecor(withoutFace)
                         if (core.endsWith(affixText)) {
                             affixStart = start + core.length - affixText.length
                             affixEnd = start + core.length
@@ -1696,7 +1773,7 @@ class SettingsActivity : Activity() {
                     }
                 }
                 ss.append(trail)
-            } else if (p.probability > 0) {
+            } else if (p.probability > 0 && !p.ignored) {
                 val (core, decor) = engine.stripTrailingDecor(rawBody)
                 ss.append(lead)
                 ss.append(core)
@@ -1762,8 +1839,10 @@ class SettingsActivity : Activity() {
                     selectTailModeCheck(tailModeOrder.indexOf(current.tailParticleMode).coerceAtLeast(0))
                     refreshTailParticleUi()
                 }
+                SubPage.KAOMOJI -> kaomojiSettings.bind()
                 SubPage.FORMAT -> {
-                    selectScopeCheck(if (current.scope == Scope.WHOLE_MESSAGE) 1 else 0)
+                    selectScopeCheck(current.scope.ordinal)
+                    botPeriodEdit.setText(current.botPeriod)
                     allowPrefixSuffixSwitch.isChecked = current.allowPrefixSuffixTogether
                     affixRepeatPenaltyEdit.setText(formatPercent(current.affixRepeatPenalty))
                     selectPanguCheck(panguOrder.indexOf(current.panguMode).coerceAtLeast(0))
@@ -1784,6 +1863,7 @@ class SettingsActivity : Activity() {
                 }
                 SubPage.IMAGE_CAPTION -> {
                     imageDescMasterSwitch.isChecked = current.imageDescMode != ImageDescMode.OFF
+                    imageDescIgnoreScopeSwitch.isChecked = current.imageDescIgnoreScope
                     refreshImageDescUi()
                 }
                 SubPage.SESSION_SCOPE -> {
@@ -1793,6 +1873,10 @@ class SettingsActivity : Activity() {
                 }
                 SubPage.FILTERS -> {
                     ignoreUrlSwitch.isChecked = current.ignoreUrl
+                    ignoreIpv4Switch.isChecked = current.ignoreIpv4
+                    commandIgnoreSwitch.isChecked = current.commandIgnore
+                    chineseOnlySwitch.isChecked = current.strongIgnoreChineseOnly
+                    suffixBlockKeywordsEdit.setText(current.suffixBlockKeywords.joinToString("\n"))
                     ignoreEmojiSwitch.isChecked = current.ignoreEmoji
                     ignoreRandomSwitch.isChecked = current.ignoreRandomLike
                     blockKeywordsEdit.setText(current.blockKeywords.joinToString("\n"))
@@ -1804,6 +1888,7 @@ class SettingsActivity : Activity() {
                     hideSessionNumberSwitch.isChecked = current.hideSessionNumber
                 }
                 SubPage.TESTER -> Unit
+                SubPage.STATISTICS -> statisticsSettings.bind()
             }
         } finally {
             isBindingUi = false
@@ -1813,6 +1898,7 @@ class SettingsActivity : Activity() {
     private fun collectTextFieldsIntoCurrent() {
         current = when (activeScreen) {
             SubPage.FORMAT -> current.copy(
+                botPeriod = botPeriodEdit.text.toString().trim().ifEmpty { "。" },
                 affixRepeatPenalty = affixRepeatPenaltyEdit.text.toString().trim()
                     .toDoubleOrNull()?.coerceIn(0.0, 99.0) ?: current.affixRepeatPenalty,
             )
@@ -1828,6 +1914,8 @@ class SettingsActivity : Activity() {
                     .toIntOrNull()?.coerceAtLeast(0) ?: current.stabilityMinGuaranteed,
             )
             SubPage.FILTERS -> current.copy(
+                suffixBlockKeywords = suffixBlockKeywordsEdit.text.toString()
+                    .lines().map(String::trim).filter(String::isNotEmpty).distinct(),
                 blockKeywords = blockKeywordsEdit.text.toString()
                     .lines().map { it.trim() }.filter { it.isNotEmpty() },
             )
@@ -1842,9 +1930,9 @@ class SettingsActivity : Activity() {
     }
 
     private fun pageTextInputs(page: SubPage): List<EditText> = when (page) {
-        SubPage.FORMAT -> listOf(affixRepeatPenaltyEdit)
+        SubPage.FORMAT -> listOf(affixRepeatPenaltyEdit, botPeriodEdit)
         SubPage.PROBABILITY -> listOf(probabilityEdit, lengthGateEdit, gradientEdit, stabilityEdit, stabilityMinGuaranteedEdit)
-        SubPage.FILTERS -> listOf(blockKeywordsEdit)
+        SubPage.FILTERS -> listOf(blockKeywordsEdit, suffixBlockKeywordsEdit)
         SubPage.FLOAT_STYLE -> listOf(floatSizeEdit, floatAlphaEdit)
         else -> emptyList()
     }
@@ -1905,6 +1993,7 @@ class SettingsActivity : Activity() {
             }
             return true
         }
+        val changedTheme = current.themeColor != saved.themeColor
         val ok = runCatching {
             val disk = ConfigBridge.load(ConfigBridge.appFile(this))
             val merged = when (disk) {
@@ -1922,6 +2011,7 @@ class SettingsActivity : Activity() {
             false
         }
         saveHandler.removeCallbacks(hideSaveStatus)
+        if (ok && changedTheme) rebuildThemedPages()
         showSaveStatus(if (ok) "已保存" else "保存失败", failed = !ok)
         if (ok) {
             refreshHomeSummaries()
@@ -1951,11 +2041,25 @@ class SettingsActivity : Activity() {
         saveHandler.removeCallbacks(saveTask)
         saveHandler.removeCallbacks(hideSaveStatus)
         saveStatusRow.visibility = View.GONE
+        val changedTheme = current.themeColor != cfg.themeColor
         current = cfg
         saved = cfg
         configWarning?.visibility = View.GONE
         if (testerActive) cancelTester()
-        screenViews.keys.forEach(::bindPage)
+        if (changedTheme) rebuildThemedPages() else screenViews.keys.forEach(::bindPage)
+    }
+
+    /** 配色入口、重载与重置都在首页。丢弃旧颜色创建的缓存页，保留用户的滚动位置。 */
+    private fun rebuildThemedPages() {
+        val scroll = pageScroll.scrollY
+        pageContainer.removeAllViews()
+        screenViews.clear()
+        homeSummaries.clear()
+        captionKindValueTvs.clear()
+        testerActive = false
+        activeScreen = SubPage.HOME
+        setContentView(buildRootView(unreadable = false))
+        pageScroll.post { pageScroll.scrollTo(0, scroll) }
     }
 
     private fun confirmResetConfig() {
@@ -1977,7 +2081,15 @@ class SettingsActivity : Activity() {
     private fun showAboutDialog() {
         val verName = BuildConfig.VERSION_NAME.ifEmpty { "1.0" }
         val verLine = getString(R.string.about_version_line, verName, BuildConfig.VERSION_CODE)
-        val message = "$verLine\n\n${getString(R.string.about_dialog_message)}"
+        val sendStatus = when {
+            KuchiguseCore.hostApp == null -> "请在 QQ 内打开此页查看发送状态"
+            KuchiguseCore.sendTextWritten -> "本次启动已改写过发送的文字"
+            KuchiguseCore.sendCallbackSeen -> "已检测到发送，尚未改写文字"
+            QqHostStartup.sendHookInstalled == true -> "已就绪，等待首次发送"
+            QqHostStartup.sendHookInstalled == false -> "发送功能加载失败"
+            else -> "正在加载发送功能"
+        }
+        val message = "$verLine\n本次 QQ 进程的消息状态：$sendStatus\n\n${getString(R.string.about_dialog_message)}"
         AlertDialog.Builder(this)
             .setTitle(R.string.about_dialog_title)
             .setMessage(message)

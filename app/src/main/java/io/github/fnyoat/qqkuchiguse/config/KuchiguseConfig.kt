@@ -46,7 +46,11 @@ data class Replacement(
     }
 }
 
-enum class Scope { PER_SENTENCE, WHOLE_MESSAGE }
+enum class Scope(val key: String) {
+    PER_SENTENCE("sentence"),
+    WHOLE_MESSAGE("whole"),
+    LAST_SENTENCE("last"),
+}
 
 /**
  * 句末已有其他语气词（如「啊、呢、吧、吗、呀」等）时的后缀处理策略。
@@ -253,6 +257,22 @@ data class KuchiguseConfig(
     val groupWhitelist: Set<String> = emptySet(),
     /** 群聊黑名单：这几个群聊不生效，其余群聊一律生效。 */
     val groupBlacklist: Set<String> = emptySet(),
+    /** v2.0 的独立保护开关与排版选项。未启用外显例外时，图片仍受会话名单约束。 */
+    val commandIgnore: Boolean = true,
+    val ignoreIpv4: Boolean = true,
+    val strongIgnoreChineseOnly: Boolean = false,
+    val suffixBlockKeywords: List<String> = emptyList(),
+    val botPeriod: String = "。",
+    val imageDescIgnoreScope: Boolean = false,
+    /** 0 跟随 QQ，其他值为用户指定的 ARGB 强调色。 */
+    val themeColor: Int = 0,
+    val statisticsEnabled: Boolean = false,
+    val statsHourlyEnabled: Boolean = false,
+    /** 仅在消息收尾命中了口癖时抽一次，概率为 0..100 的整数百分比。 */
+    val kaomojiEnabled: Boolean = true,
+    val kaomojiProbability: Int = 20,
+    val kaomojiMatchTone: Boolean = true,
+    val kaomojiList: List<String> = KaomojiCatalog.faces,
 ) {
 
     /** 这一类当前生效的那份名单。 */
@@ -405,7 +425,7 @@ data class KuchiguseConfig(
         return JSONObject()
             .put("enabled", enabled)
             .put("probability", probabilityExpr)
-            .put("scope", if (scope == Scope.PER_SENTENCE) "sentence" else "whole")
+            .put("scope", scope.key)
             .put("affixes", affixesArr)
             .put("affixRepeatPenalty", affixRepeatPenalty)
             .put("allowPrefixSuffixTogether", allowPrefixSuffixTogether)
@@ -428,6 +448,7 @@ data class KuchiguseConfig(
                 },
             )
             .put("botChinesePeriod", botChinesePeriod)
+            .put("botPeriod", botPeriod)
             .put("lineEndsSentence", lineEndsSentence)
             .put("affixTailTilde", affixTailTilde)
             .put("tailParticleMode", tailParticleMode.name.lowercase())
@@ -435,6 +456,18 @@ data class KuchiguseConfig(
             .put("tailProtectedWords", JSONArray().apply { tailProtectedWords.forEach { put(it) } })
             .put("replacements", replacementsArr)
             .put("ignoreUrl", ignoreUrl)
+            .put("ignoreIpv4", ignoreIpv4)
+            .put("commandIgnore", commandIgnore)
+            .put("strongIgnoreChineseOnly", strongIgnoreChineseOnly)
+            .put("suffixBlockKeywords", JSONArray(suffixBlockKeywords))
+            .put("imageDescIgnoreScope", imageDescIgnoreScope)
+            .put("themeColor", themeColor)
+            .put("statisticsEnabled", statisticsEnabled)
+            .put("statsHourlyEnabled", statsHourlyEnabled)
+            .put("kaomojiEnabled", kaomojiEnabled)
+            .put("kaomojiProbability", kaomojiProbability)
+            .put("kaomojiMatchTone", kaomojiMatchTone)
+            .put("kaomojiList", JSONArray(kaomojiList))
             .put("ignoreEmoji", ignoreEmoji)
             .put("ignoreRandom", ignoreRandomLike)
             .put("hideSessionNumber", hideSessionNumber)
@@ -517,7 +550,11 @@ data class KuchiguseConfig(
                         bases = bases,
                     )
                 }
-                if (out.isNotEmpty()) return CaptionKindsRead(out, mergedAffixes)
+                // 新版也会写空对象。老配置若还有全局底句或专用列表，仍需迁移到各分类。
+                if (out.isNotEmpty() || (obj.length() == 0 && !legacyRandomBase &&
+                        legacyBases.isEmpty() && mode != ImageDescMode.DEDICATED)) {
+                    return CaptionKindsRead(out, mergedAffixes)
+                }
             }
             if (!legacyRandomBase && legacyBases.isEmpty() && legacyAffixes.isEmpty() && mode == ImageDescMode.OFF) {
                 return CaptionKindsRead(emptyMap(), emptyList())
@@ -556,12 +593,23 @@ data class KuchiguseConfig(
                 val a = o.optJSONArray(key) ?: return emptyList()
                 return (0 until a.length()).mapNotNull { a.optString(it) }
             }
+            fun readLines(key: String, fallback: List<String> = emptyList()): List<String> {
+                val a = o.optJSONArray(key) ?: return fallback
+                val entries = LinkedHashSet<String>()
+                for (i in 0 until a.length()) {
+                    val value = a.opt(i) as? String ?: continue
+                    for (line in value.lineSequence()) line.trim().takeIf(String::isNotEmpty)?.let(entries::add)
+                }
+                val lines = entries.toList()
+                return if (lines == fallback) fallback else lines
+            }
             val affixes = (o.optJSONArray("affixes")?.let { a ->
                 (0 until a.length()).mapNotNull { idx ->
                     a.optJSONObject(idx)?.let { AffixItem.fromJson(it) }
                 }
             } ?: emptyList()).ifEmpty {
-                parseArray("tics").map { AffixItem(AffixKind.SUFFIX, it, 100) }
+                if (!o.has("affixes") && !o.has("tics")) DEFAULT.affixes
+                else parseArray("tics").map { AffixItem(AffixKind.SUFFIX, it, 100) }
             }
             val replacements = if (o.has("replacements")) {
                 o.optJSONArray("replacements")?.let { a ->
@@ -613,7 +661,7 @@ data class KuchiguseConfig(
             return KuchiguseConfig(
                 enabled = o.optBoolean("enabled", true),
                 probabilityExpr = o.optString("probability", "1"),
-                scope = if (o.optString("scope", "sentence") == "whole") Scope.WHOLE_MESSAGE else Scope.PER_SENTENCE,
+                scope = Scope.entries.firstOrNull { it.key == o.optString("scope") } ?: Scope.PER_SENTENCE,
                 affixes = affixes,
                 affixRepeatPenalty = o.optDouble("affixRepeatPenalty", 20.0)
                     .coerceIn(0.0, 99.0),
@@ -632,6 +680,7 @@ data class KuchiguseConfig(
                 imageDescAffixes = (parsedPublicAffixes + kindsRead.publicAffixes).distinct(),
                 imageDescKinds = kindsRead.kinds,
                 botChinesePeriod = o.optBoolean("botChinesePeriod", false),
+                botPeriod = o.optString("botPeriod", "。").lineSequence().first().trim().ifEmpty { "。" },
                 lineEndsSentence = o.optBoolean("lineEndsSentence", false),
                 affixTailTilde = o.optBoolean("affixTailTilde", false),
                 tailParticleMode = tailParticleMode,
@@ -639,6 +688,19 @@ data class KuchiguseConfig(
                 tailProtectedWords = tailProtectedWords,
                 replacements = replacements,
                 ignoreUrl = o.optBoolean("ignoreUrl", true),
+                // 旧版只有网址总开关，保留用户曾经关闭 IPv4 保护的选择。
+                ignoreIpv4 = o.optBoolean("ignoreIpv4", o.optBoolean("ignoreUrl", true)),
+                commandIgnore = o.optBoolean("commandIgnore", true),
+                strongIgnoreChineseOnly = o.optBoolean("strongIgnoreChineseOnly", false),
+                suffixBlockKeywords = readLines("suffixBlockKeywords"),
+                imageDescIgnoreScope = o.optBoolean("imageDescIgnoreScope", false),
+                themeColor = o.optInt("themeColor", 0),
+                statisticsEnabled = o.optBoolean("statisticsEnabled", false),
+                statsHourlyEnabled = o.optBoolean("statsHourlyEnabled", false),
+                kaomojiEnabled = o.optBoolean("kaomojiEnabled", DEFAULT.kaomojiEnabled),
+                kaomojiProbability = o.optInt("kaomojiProbability", DEFAULT.kaomojiProbability).coerceIn(0, 100),
+                kaomojiMatchTone = o.optBoolean("kaomojiMatchTone", DEFAULT.kaomojiMatchTone),
+                kaomojiList = readLines("kaomojiList", KaomojiCatalog.faces),
                 ignoreEmoji = o.optBoolean("ignoreEmoji", true),
                 ignoreRandomLike = o.optBoolean("ignoreRandom", true),
                 hideSessionNumber = o.optBoolean("hideSessionNumber", false),

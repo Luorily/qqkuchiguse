@@ -89,9 +89,9 @@ object ActProxy {
     /**
      * 在宿主 QQ 主进程注册广播接收器，响应模块引导页（LSPosed 模块设置 / 桌面图标）发来的「打开设置」指令。
      */
+    @Synchronized
     fun registerOpenSettingsReceiver(app: Application) {
         if (receiverRegistered) return
-        receiverRegistered = true
         runCatching {
             val filter = IntentFilter(ACTION_OPEN_SETTINGS)
             val receiver = object : BroadcastReceiver() {
@@ -99,11 +99,14 @@ object ActProxy {
                     triggerExternalOpenSettings(app)
                 }
             }
-            if (Build.VERSION.SDK_INT >= 33) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 app.registerReceiver(receiver, filter, Context.RECEIVER_EXPORTED)
             } else {
+                // API 32 及以下没有导出标志，必须用旧重载接收来自模块应用的显式广播。
+                @Suppress("UnspecifiedRegisterReceiverFlag")
                 app.registerReceiver(receiver, filter)
             }
+            receiverRegistered = true
             Log.i(TAG, "registered ACTION_OPEN_SETTINGS receiver in host")
         }.onFailure {
             Log.w(TAG, "registerOpenSettingsReceiver failed: ${it.message}")

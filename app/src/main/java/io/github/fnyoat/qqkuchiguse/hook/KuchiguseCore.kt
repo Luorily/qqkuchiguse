@@ -13,7 +13,10 @@ import io.github.fnyoat.qqkuchiguse.FloatController
 import io.github.fnyoat.qqkuchiguse.config.CaptionKind
 import io.github.fnyoat.qqkuchiguse.config.ConfigBridge
 import io.github.fnyoat.qqkuchiguse.config.KuchiguseConfig
+import io.github.fnyoat.qqkuchiguse.config.Scope
 import io.github.fnyoat.qqkuchiguse.engine.KuchiguseEngine
+import io.github.fnyoat.qqkuchiguse.engine.RewriteCounts
+import io.github.fnyoat.qqkuchiguse.config.StatisticsStore
 import io.github.fnyoat.qqkuchiguse.engine.cachedDraw
 import io.github.fnyoat.qqkuchiguse.hook.SessionTracker.isGroupChat
 import java.lang.reflect.Field
@@ -79,6 +82,14 @@ object KuchiguseCore {
 
     fun app(): Application? = hostApp
 
+    @Volatile
+    var sendCallbackSeen = false
+        private set
+
+    @Volatile
+    var sendTextWritten = false
+        private set
+
     /**
      * sendMsg 前置：把消息列表里的文本加上口癖。
      *
@@ -86,6 +97,7 @@ object KuchiguseCore {
      * 和 modern 的 `chain.getArgs()`（List）都能直接传进来。
      */
     fun applyToSendMsgArgs(args: List<Any?>, contact: Any? = null) {
+        sendCallbackSeen = true
         if (args.size < 3) return
         val msgElements = args[2] as? java.util.ArrayList<*> ?: return
         // effective()：把号码化之前写进名单的老 uid 条目换成号码，否则判定永远对不上。
@@ -93,24 +105,77 @@ object KuchiguseCore {
         if (!config.enabled) return
         val isGroup = isGroupChat(contact)
         val key = sessionKeyIfNeeded(config, contact)
-        if (!config.enabledForSession(key, isGroup)) return
-        // 图片外显整块都没开时，applyImageDesc 每个元素都要反射找 pic/face/bubble 子元素、
-        // 再读字段，最后却一个字段也不会写。四类全都禁掉就整段跳过，省掉这些纯白跑的反射。
-        val anyCaption = CaptionKind.entries.any { config.captionEnabled(it) }
-        // 「整条消息只抽一次底句」：同一条消息里同类型共用一次抽签结果，所以缓存建在消息这一层。
-        val baseCache = if (anyCaption) HashMap<CaptionKind, String?>() else null
-        for (element in msgElements) {
-            val textElement = reflectGetTextElement(element)
-            if (textElement != null) {
-                val content = reflectGetContent(textElement)
-                if (!content.isNullOrEmpty()) {
-                    val newContent = KuchiguseEngine.process(content, config)
-                    if (newContent != null) reflectSetContent(textElement, newContent)
+        val changes = rewriteElements(msgElements, config, config.enabledForSession(key, isGroup))
+        if (changes != null) app()?.let { StatisticsStore.record(it, changes, config.statsHourlyEnabled) }
+    }
+
+    private class TextPart(val index: Int, val target: Any, val content: String)
+
+    /** 必须先看完整消息再写入。QQ 可以把 @、命令和参数放在三个独立的元素里。 */
+    internal fun rewriteElements(elements: List<*>, config: KuchiguseConfig, inScope: Boolean): RewriteCounts? {
+        if (!config.enabled || elements.isEmpty()) return null
+        val anyCaption = (inScope || config.imageDescIgnoreScope) && CaptionKind.entries.any(config::captionEnabled)
+        if (!inScope && !anyCaption) return null
+
+        val parts = ArrayList<TextPart>(elements.size)
+        val combined = if (config.commandIgnore || config.blockKeywords.isNotEmpty()) StringBuilder() else null
+        for ((index, element) in elements.withIndex()) {
+            val text = reflectGetTextElement(element)
+            if (isMention(text) || isMention(element)) {
+                // 名字本身可能含空白、斜杠或表情。只保留一个 @ 占位，绝不改写提及元素。
+                combined?.append(" @ ")
+                continue
+            }
+            if (text == null) continue
+            val content = reflectGetContent(text) ?: continue
+            combined?.append(content)
+            if (inScope && content.isNotBlank()) parts.add(TextPart(index, text, content))
+        }
+        if (combined != null && KuchiguseEngine.blockedMessage(combined.toString(), config)) return null
+
+        var changes: RewriteCounts? = null
+        for (part in parts) {
+            if (config.scope == Scope.LAST_SENTENCE && part !== parts.last()) continue
+            val counts = if (config.statisticsEnabled) RewriteCounts() else null
+            val result = KuchiguseEngine.processElement(
+                part.content, config, allowKaomoji = part.index == elements.lastIndex, counts,
+            ) ?: continue
+            if (reflectSetContent(part.target, result)) {
+                sendTextWritten = true
+                if (counts != null) {
+                    if (changes == null) changes = counts else changes.add(counts)
                 }
             }
-            if (baseCache != null) applyImageDesc(element, config, baseCache)
+        }
+        if (anyCaption) {
+            val baseCache = HashMap<CaptionKind, String?>()
+            for (element in elements) applyImageDesc(element, config, baseCache)
+        }
+        return changes
+    }
+
+    /** 不同 QQ 版本在 TextElement 上标记 atType，或单独提供 AtElement / 取名字的方法。 */
+    private class MentionAccessors(cls: Class<*>) {
+        private val type = findHierarchyMethod(cls, "getAtType")
+        private val typeField = if (type == null) findHierarchyField(cls, "atType") else null
+        private val nested = findHierarchyMethod(cls, "getAtElement")
+        private val name = findHierarchyMethod(cls, "getAtName") ?: findHierarchyMethod(cls, "atName")
+            ?: if (cls.simpleName.contains("At", ignoreCase = true)) {
+                findHierarchyMethod(cls, "getUidName") ?: findHierarchyMethod(cls, "uidName")
+            } else null
+
+        fun matches(obj: Any): Boolean {
+            val atType = (type?.invoke(obj) ?: typeField?.get(obj)) as? Number
+            return (atType != null && atType.toInt() != 0) || nested?.invoke(obj) != null ||
+                !(name?.invoke(obj) as? String).isNullOrBlank()
         }
     }
+
+    private val mentionAccessors = java.util.concurrent.ConcurrentHashMap<Class<*>, MentionAccessors>()
+
+    private fun isMention(obj: Any?): Boolean = obj != null && runCatching {
+        mentionAccessors.getOrPut(obj.javaClass) { MentionAccessors(obj.javaClass) }.matches(obj)
+    }.getOrDefault(false)
 
     /**
      * 给图片 / 表情 / 平底锅写外显描述。
@@ -163,10 +228,8 @@ object KuchiguseCore {
                 add("content")
             }
         }
-        if (hits.isEmpty()) {
-            Log.d(TAG, "image desc: nothing written on ${element.javaClass.simpleName}")
-        } else {
-            Log.d(TAG, "image desc -> ${hits.joinToString()}")
+        if (Log.isLoggable(TAG, Log.DEBUG) && hits.isNotEmpty()) {
+            Log.d(TAG, "image desc -> " + hits.joinToString())
         }
     }
 
@@ -202,20 +265,8 @@ object KuchiguseCore {
             ?: randomBase?.takeIf { it.isNotBlank() }
             ?: qqBase
         val desc = KuchiguseEngine.imageCaption(config, kind, base, origin)
-        if (desc == null) {
-            Log.d(TAG, "desc[$kind] origin='$origin' base='$base' -> skipped")
-            return false
-        }
-        val written = runCatching { write(target, desc) }.getOrDefault(false)
-        Log.d(
-            TAG,
-            "desc[$kind] origin='$origin' base='$base' -> " +
-                "${if (written) "wrote" else "WRITE FAILED"} '$desc'",
-        )
-        if (written) {
-            Log.d(TAG, "desc[$kind] took '$desc'")
-        }
-        return written
+        if (desc == null) return false
+        return runCatching { write(target, desc) }.getOrDefault(false)
     }
 
     /**
@@ -237,7 +288,7 @@ object KuchiguseCore {
     private fun getStringMember(target: Any, names: List<String>): String? {
         for (n in names) {
             val getter = findHierarchyMethod(target.javaClass, "get${n.replaceFirstChar { it.uppercase() }}")
-                ?.takeIf { it.parameterCount == 0 && it.returnType == String::class.java }
+                ?.takeIf { it.returnType == String::class.java }
             if (getter != null) {
                 val v = runCatching {
                     getter.isAccessible = true
@@ -278,8 +329,7 @@ object KuchiguseCore {
      */
     private fun setStringMember(target: Any, names: List<String>, value: String): Boolean {
         for (n in names) {
-            val setter = findHierarchyMethod(target.javaClass, "set${n.replaceFirstChar { it.uppercase() }}")
-                ?.takeIf { it.parameterCount == 1 && it.parameterTypes[0] == String::class.java }
+            val setter = findHierarchyMethod(target.javaClass, "set${n.replaceFirstChar { it.uppercase() }}", String::class.java)
             if (setter != null && runCatching {
                     setter.isAccessible = true
                     setter.invoke(target, value)
@@ -306,8 +356,7 @@ object KuchiguseCore {
      * `setXxx(String)`，再试字段。写成功返回 true。
      */
     private fun setGenericMember(target: Any, member: String, value: String): Boolean {
-        val generic = findHierarchyMethod(target.javaClass, "set")
-            ?.takeIf { it.parameterCount == 2 && it.parameterTypes[0] == String::class.java }
+        val generic = findHierarchyMethod(target.javaClass, "set", String::class.java, Any::class.java)
         if (generic != null && runCatching {
                 generic.isAccessible = true
                 generic.invoke(target, member, value)
@@ -318,9 +367,9 @@ object KuchiguseCore {
         return setStringMember(target, listOf(member.replaceFirstChar { it.uppercase() }, member), value)
     }
 
-/** 沿继承链找一个同名字段；`getMethod` 只找 public 的，字段同样要兜底。 */
+    /** 沿继承链查字段。按实际 Class 缓存，热更新后的同名类可以来自另一个加载器。 */
     private fun findHierarchyField(cls: Class<*>, name: String): java.lang.reflect.Field? {
-        val key = "$cls#$name"
+        val key = cls to name
         fieldCache[key]?.let { return it }
         if (key in noFieldKeys) return null
         var c: Class<*>? = cls
@@ -505,27 +554,28 @@ object KuchiguseCore {
      */
     fun canonicalSessionKey(obj: Any?): String? = SessionTracker.peerUidOfStable(obj)
 
-    @Volatile
+    private val textElementMethods = java.util.concurrent.ConcurrentHashMap<Class<*>, Method>()
 
-    private var textElementMethod: Method? = null
+    private class TextAccessors(cls: Class<*>) {
+        val getter = runCatching { findHierarchyMethod(cls, "getContent") }.getOrNull()
+            ?.takeIf { it.returnType == String::class.java }
+        val setter = runCatching { findHierarchyMethod(cls, "setContent", String::class.java) }.getOrNull()
+        val field = runCatching { findHierarchyField(cls, "content") }.getOrNull()
+            ?.takeIf { it.type == String::class.java }
+    }
 
-    @Volatile
-    private var contentMethod: Method? = null
-
-    @Volatile
-    private var contentField: Field? = null
-
-    @Volatile
-    private var setContentMethod: Method? = null
+    private val textAccessors = java.util.concurrent.ConcurrentHashMap<Class<*>, TextAccessors>()
 
     /**
      * 已经确认没有 `textElement` 的元素类。图片/表情类每发一条消息都会被问一次
      * [reflectGetTextElement]，不记下来的话每次都白沿继承链找两遍。
      */
-    private val noTextElementClasses = java.util.concurrent.ConcurrentHashMap.newKeySet<Class<*>>()
+    private val noTextElementClasses = java.util.Collections.newSetFromMap(
+        java.util.concurrent.ConcurrentHashMap<Class<*>, Boolean>(),
+    )
 
     /**
-     * 字段查找的结果，键是 `类名#字段名`。
+     * 字段查找的结果，键是声明对象的类及字段名。
      *
      * [findHierarchyField] 原来每调一次就沿继承链重扫一遍 `declaredFields`。这个方法
      * 在读/写 `summary`、`title`、`picSubType` 这些成员时都会走到，而每发一条图片消息
@@ -534,10 +584,12 @@ object KuchiguseCore {
      * 命中和未命中都记：未命中进 [noFieldKeys]，避免每次都为「这个类确实没有这个字段」
      * 重走一遍整条链。
      */
-    private val fieldCache = java.util.concurrent.ConcurrentHashMap<String, java.lang.reflect.Field>()
+    private val fieldCache = java.util.concurrent.ConcurrentHashMap<Pair<Class<*>, String>, Field>()
 
     /** 确认不存在的 `类名#字段名` 组合。 */
-    private val noFieldKeys = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    private val noFieldKeys = java.util.Collections.newSetFromMap(
+        java.util.concurrent.ConcurrentHashMap<Pair<Class<*>, String>, Boolean>(),
+    )
 
     /**
      * 取消息元素对象。
@@ -548,35 +600,41 @@ object KuchiguseCore {
      */
     private fun reflectGetTextElement(element: Any?): Any? {
         if (element == null) return null
-        // 先查否定缓存，再试那个全局正缓存：图片元素调正缓存里的方法会抛 IllegalArgumentException，
-        // 每次都要付一次异常构造；已知没有 textElement 的类直接在这里短路。
         val cls = element.javaClass
         if (cls in noTextElementClasses) return null
-        textElementMethod?.let { m ->
-            runCatching { return m.invoke(element) }
+        textElementMethods[cls]?.let { m ->
+            return runCatching { m.invoke(element) }.getOrNull()
         }
-        val found = findHierarchyMethod(cls, "getTextElement")
-            ?: findHierarchyMethod(cls, "textElement")
+        val found = runCatching {
+            findHierarchyMethod(cls, "getTextElement") ?: findHierarchyMethod(cls, "textElement")
+        }.getOrNull()
         if (found == null) {
             // 没有就是没有：方法/字段不会在类加载后再冒出来，可以安全地记住。
             noTextElementClasses.add(cls)
             return null
         }
-        runCatching { found.isAccessible = true }
-        textElementMethod = found
+        textElementMethods[cls] = found
         return runCatching { found.invoke(element) }.getOrNull()
     }
 
-    /** 沿继承链找一个无参、同名（忽略大小写）的方法；重载按第一个命中算。 */
-    private fun findHierarchyMethod(cls: Class<*>, name: String): Method? {
+    // 无参查询频繁用于图片和提及元素。按真实 Class 缓存，防止热更新后复用别的类加载器中的方法。
+    private class Getter(val method: Method?)
+    private val getters = java.util.concurrent.ConcurrentHashMap<Pair<Class<*>, String>, Getter>()
+
+    private fun findHierarchyMethod(cls: Class<*>, name: String): Method? =
+        getters.getOrPut(cls to name) { Getter(findHierarchyMethod(cls, name, *emptyArray())) }.method
+
+    /** 按方法名和参数类型查找，区分同名 getter、setter 及重载。 */
+    private fun findHierarchyMethod(cls: Class<*>, name: String, vararg parameterTypes: Class<*>): Method? {
         var c: Class<*>? = cls
         var n = 0
         while (c != null && c != Any::class.java && n < 8) {
-            // 先比 parameterCount 再比名字：parameterTypes 每次访问都要克隆一份数组，拿它当谓词
-            // 等于给链上每个方法都白克隆一次；parameterCount 只是读一个数，便宜得多。
             c.declaredMethods.firstOrNull { m ->
-                m.parameterCount == 0 && m.name.equals(name, ignoreCase = true)
-            }?.let { return it }
+                m.name.equals(name, ignoreCase = true) && m.parameterTypes.contentEquals(parameterTypes)
+            }?.let {
+                it.isAccessible = true
+                return it
+            }
             c = c.superclass
             n++
         }
@@ -584,39 +642,16 @@ object KuchiguseCore {
     }
 
     private fun reflectGetContent(textElement: Any): String? {
-        return try {
-            if (contentMethod == null) {
-                contentMethod = textElement.javaClass.getMethod("getContent").also { it.isAccessible = true }
-            }
-            contentMethod!!.invoke(textElement) as? String
-        } catch (t: Throwable) {
-            try {
-                if (contentField == null) {
-                    contentField = textElement.javaClass.getDeclaredField("content").also { it.isAccessible = true }
-                }
-                contentField!!.get(textElement) as? String
-            } catch (t2: Throwable) {
-                null
-            }
-        }
+        val access = textAccessors.getOrPut(textElement.javaClass) { TextAccessors(textElement.javaClass) }
+        return runCatching { access.getter?.invoke(textElement) as? String }.getOrNull()
+            ?: runCatching { access.field?.get(textElement) as? String }.getOrNull()
     }
 
-    private fun reflectSetContent(textElement: Any, value: String) {
-        try {
-            if (setContentMethod == null) {
-                setContentMethod = textElement.javaClass.getMethod("setContent", String::class.java)
-                    .also { it.isAccessible = true }
-            }
-            setContentMethod!!.invoke(textElement, value)
-        } catch (t: Throwable) {
-            try {
-                if (contentField == null) {
-                    contentField = textElement.javaClass.getDeclaredField("content").also { it.isAccessible = true }
-                }
-                contentField!!.set(textElement, value)
-            } catch (t2: Throwable) {
-                // ignore
-            }
-        }
+    private fun reflectSetContent(textElement: Any, value: String): Boolean {
+        val access = textAccessors.getOrPut(textElement.javaClass) { TextAccessors(textElement.javaClass) }
+        val setter = access.setter
+        if (setter != null && runCatching { setter.invoke(textElement, value) }.isSuccess) return true
+        val field = access.field ?: return false
+        return runCatching { field.set(textElement, value) }.isSuccess
     }
 }

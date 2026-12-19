@@ -8,6 +8,7 @@ package io.github.fnyoat.qqkuchiguse.engine
 import io.github.fnyoat.qqkuchiguse.config.AffixItem
 import io.github.fnyoat.qqkuchiguse.config.AffixKind
 import io.github.fnyoat.qqkuchiguse.config.CaptionKind
+import io.github.fnyoat.qqkuchiguse.config.KaomojiCatalog
 import io.github.fnyoat.qqkuchiguse.config.KuchiguseConfig
 import io.github.fnyoat.qqkuchiguse.config.PanguMode
 import io.github.fnyoat.qqkuchiguse.config.Scope
@@ -46,13 +47,32 @@ object KuchiguseEngine {
     private fun tailTildeEnabled(cfg: KuchiguseConfig): Boolean =
         cfg.affixTailTilde && !cfg.botChinesePeriod
 
-    // 宁可漏判也不能把 `Python3.11`、`e.g.` 当链接——误判会让整句被当成纯链接跳过。所以裸域名
-    // 必须以字母结尾的顶级域收尾，纯数字 IP 单独放行。
-    private val URL_REGEX = Regex(
-        "(?i)(https?://\\S+|ftp://\\S+|www\\.[a-z0-9-]+(?:\\.[a-z0-9-]+)+|" +
-            "\\b[a-z0-9][a-z0-9-]*(?:\\.[a-z0-9-]+)*\\.[a-z]{2,}\\b|" +
-            "\\b\\d{1,3}(?:\\.\\d{1,3}){3}\\b)"
-    )
+    // 合并搜索时先匹配完整网址，避免子路径里的 IP 再次命中，产生重叠的遮罩区间。
+    private const val PATH = "(?::[0-9]{1,5})?(?:[/?#][a-z0-9_.~:/?#\\[\\]@!$&'()*+,;=%-]*)?"
+    private const val DOMAIN = "(?:https?://\\S+|ftp://\\S+|(?:www\\.|\\b)[a-z0-9][a-z0-9-]*(?:\\.[a-z0-9-]+)*\\.[a-z]{2,}\\b$PATH)"
+    private const val IPV4 = "\\b\\d{1,3}(?:\\.\\d{1,3}){3}\\b$PATH"
+    private val domains = Regex("(?i)$DOMAIN")
+    private val ips = Regex("(?i)$IPV4")
+    private val links = Regex("(?i)$DOMAIN|$IPV4")
+
+    private fun linkRegex(cfg: KuchiguseConfig): Regex? = when {
+        cfg.ignoreUrl && cfg.ignoreIpv4 -> links
+        cfg.ignoreUrl -> domains
+        cfg.ignoreIpv4 -> ips
+        else -> null
+    }
+
+    // 避开邮箱和网址中的 @。QQ 在提及和命令之间也可能插入不换行空格或四分之一全角空格。
+    private val command = Regex("(?:^|[^a-zA-Z0-9_./@-])@[^@\\s\\p{Zs}/]{0,64}[\\s\\p{Zs}]*/")
+
+    fun looksLikeCommand(text: String): Boolean =
+        '@' in text && '/' in text && command.containsMatchIn(text)
+
+    internal fun blockedMessage(text: String, cfg: KuchiguseConfig): Boolean =
+        hitsBlockKeyword(text, cfg) || (cfg.commandIgnore && looksLikeCommand(text))
+
+    private fun blocksSuffix(core: String, cfg: KuchiguseConfig): Boolean =
+        cfg.suffixBlockKeywords.any { it.isNotEmpty() && core.endsWith(it) }
 
     /**
      * 图片 / 表情 / 平底锅的外显描述。返回要写进字段的整串，null 表示这个元素不该动。
@@ -215,55 +235,113 @@ object KuchiguseEngine {
         return pickAffix(items, cfg.affixRepeatPenalty)?.takeIf { it.text.isNotEmpty() }
     }
 
-    /**
-     * 处理发送文本。返回 null 表示保持原样。
-     *
-     * [PanguMode.WHOLE_MESSAGE] 的整条扫描放在最外层，跟 [botChinesePeriod] 一样独立于
-     * 抽签闸门：闸门没掷中、一个口癖都没配、甚至整段消息只被补了个句号，该补的空格照样补。
-     */
-    fun process(text: String, cfg: KuchiguseConfig): String? {
+    /** 正文转换。没有变化时返回 null。图片外显和预览都不会记入发送统计。 */
+    fun process(text: String, cfg: KuchiguseConfig): String? =
+        processElement(text, cfg, allowKaomoji = true)
+
+    /** QQ 可能把一条消息拆成多个元素，只有真正位于末尾的文本允许抽颜文字。 */
+    internal fun processElement(
+        text: String,
+        cfg: KuchiguseConfig,
+        allowKaomoji: Boolean,
+        counts: RewriteCounts? = null,
+    ): String? = rewrite(text, cfg, allowKaomoji, counts, previews = null)
+
+    private fun rewrite(
+        text: String,
+        cfg: KuchiguseConfig,
+        allowKaomoji: Boolean,
+        counts: RewriteCounts?,
+        previews: MutableList<ChunkPreview>?,
+    ): String? {
         val trimmed = text.trim()
-        // 禁用、空消息、命中屏蔽词：整条不许动，盘古也不能碰。抽签没中那种「处理了但等于
-        // 没处理」不算这种，照样要补空格——所以这个闸门跟 [refine] 分开写。
-        if (!cfg.enabled || trimmed.isEmpty()) return null
-        if (hitsBlockKeyword(trimmed, cfg)) return null
-
-        val refined = refine(trimmed, cfg)
-        val out = if (cfg.panguMode == PanguMode.WHOLE_MESSAGE) panguSpaces(refined, cfg) else refined
-        return if (out == trimmed) null else out
-    }
-
-    private fun refine(trimmed: String, cfg: KuchiguseConfig): String {
-        // 补句号和口癖抽签是两件独立的事，先补句号，后面口癖照常贴在这个基础上。
-        // 抽签没中、或者压根没配口癖时，也不能把句号还回去。
-        val withPeriod = if (cfg.botChinesePeriod) addChinesePeriod(trimmed, cfg) else trimmed
-        val affixList = cfg.affixes
-        if (affixList.isEmpty()) return withPeriod
-        pruneAffixMisses(affixList)
-
-        // Gate 1: 总概率池。强制对仗的句子绕过此门
-        val plans = classifyChunks(splitSentences(trimmed), cfg)
-        // 走下标而不是 `any { it.forced }`：这条每条消息都跑，后者每次分配一个迭代器。
-        var hasForcedCouplet = false
-        for (i in plans.indices) if (plans[i].forced) { hasForcedCouplet = true; break }
-        val poolProb = poolProbability(cfg, plans, trimmed, hasForcedCouplet)
-        if (!hasForcedCouplet && Random.nextDouble() >= poolProb) return withPeriod
-
-        // 补过句号的话句读边界可能变，得以新文本重新分句、重新分类；没补（默认配置）就
-        // 沿用上面那份。只给最终使用的分句分配保底名额。
-        val finalPlans = if (withPeriod === trimmed) {
-            plans
-        } else {
-            classifyChunks(splitSentences(withPeriod), cfg)
+        if (trimmed.isEmpty()) return null
+        if (!cfg.enabled || blockedMessage(trimmed, cfg) || hasCustomFace(trimmed, cfg)) {
+            if (previews != null) for (raw in splitSentences(text)) {
+                previews.add(ChunkPreview(raw, 0.0, false, true, false, raw))
+            }
+            return null
         }
-        finishPlans(finalPlans, cfg, poolProb)
-        return buildString(withPeriod.length) {
-            rewritePlans(finalPlans, cfg, { kind -> pickAffix(affixList, cfg.affixRepeatPenalty, kind) }) { _, _, result ->
-                append(result)
+
+        val plans = classifyChunks(splitSentences(trimmed), cfg)
+        if (cfg.affixes.isNotEmpty()) {
+            val forced = plans.any { it.forced }
+            val pool = poolProbability(cfg, plans, trimmed, forced)
+            if (forced || Random.nextDouble() < pool) {
+                finishPlans(plans, cfg, pool)
+                if (previews == null) pruneAffixMisses(cfg.affixes)
+                rewritePlans(plans, cfg, counts, preview = previews != null)
+            } else if (previews != null) {
+                for (plan in plans) if (plan.operable) plan.dots = pool
             }
         }
+
+        // 补标点不依赖抽签。改写后再补，避免自定义的多字符句末符号被切分、替换或挤到口癖前面。
+        for ((i, plan) in plans.withIndex()) {
+            if (cfg.botChinesePeriod && (i == plans.lastIndex ||
+                    (cfg.lineEndsSentence && plan.raw.last().let { it == '\r' || it == '\n' }))) {
+                plan.result = appendPeriod(plan.raw, plan.result, cfg)
+            }
+            if (cfg.panguMode == PanguMode.WHOLE_MESSAGE) plan.result = panguSpaces(plan.result, cfg)
+        }
+        if (allowKaomoji && cfg.kaomojiEnabled && cfg.kaomojiProbability > 0) {
+            appendKaomoji(plans, cfg, counts, preview = previews != null)
+        }
+
+        // 只改消息内容。尤其是 @ 元素后的前导空格和行末换行，应当原样交还 QQ。
+        val start = text.indexOfFirst { !it.isWhitespace() }
+        val lead = text.substring(0, start)
+        val trail = text.substring(start + trimmed.length)
+        val out = buildString(text.length) {
+            for ((i, plan) in plans.withIndex()) {
+                val before = if (i == 0) lead else ""
+                val after = if (i == plans.lastIndex) trail else ""
+                append(before).append(plan.result).append(after)
+                previews?.add(ChunkPreview(
+                    before + plan.raw + after, plan.dots, plan.forced, plan.ignored,
+                    plan.result != plan.raw, before + plan.result + after, plan.affix, plan.kaomoji,
+                ))
+            }
+        }
+        return out.takeIf { it != text }
     }
 
+    /** 用户手打的自定义表情可能紧贴正文、末尾还带标点。纯字母的自定义项不要误伤单词。 */
+    private fun hasCustomFace(text: String, cfg: KuchiguseConfig): Boolean {
+        if (cfg.kaomojiList === KaomojiCatalog.faces) return false
+        val unpunctuated = text.trimEnd { isTrailingPunct(it) || it.isWhitespace() }
+        return cfg.kaomojiList.any { face ->
+            if (face.isEmpty() || face in KaomojiCatalog.moods) return@any false
+            val end = when {
+                text.endsWith(face) -> text.length
+                unpunctuated.endsWith(face) -> unpunctuated.length
+                else -> return@any false
+            }
+            end == face.length || text[end - face.length - 1].isWhitespace() || face.any { !it.isLetterOrDigit() }
+        }
+    }
+
+    private fun appendKaomoji(
+        plans: List<ChunkPlan>,
+        cfg: KuchiguseConfig,
+        counts: RewriteCounts?,
+        preview: Boolean,
+    ) {
+        // 重复的全角标点可能各占一段。只允许越过标点，不能把前一句的表情放到后一句或链接后面。
+        val last = plans.lastOrNull { !isPunctPlaceholder(it.raw) } ?: return
+        if (last.affix == null) return
+        val body = last.result.trimEnd()
+        val end = trailingDecorStart(body)
+        if (end == 0 || !body[end - 1].isLetterOrDigit()) return
+        if ((end until body.length).any { !isTrailingPunct(body[it]) && !body[it].isWhitespace() }) return
+        if (endsProtected(body.substring(0, end), cfg) || last.suffixBlocked) return
+        val face = Kaomoji.draw(last.raw, cfg, preview) ?: return
+        plans.last().apply {
+            result += " $face"
+            kaomoji = face
+        }
+        if (counts != null) counts.kaomoji++
+    }
 
     /** 有没有这个类型的口癖。走下标遍历，`any {}` 对 List 也会取迭代器。 */
     private fun hasKind(items: List<AffixItem>, kind: AffixKind): Boolean {
@@ -303,7 +381,12 @@ object KuchiguseEngine {
         val operable: Boolean = false,
         /** `cfg.lengthProbability(句长)`，以前在同一句上算三遍（eligible、dots、保底排序）。 */
         val lenProb: Double = 0.0,
-    )
+        val suffixBlocked: Boolean = false,
+    ) {
+        var result: String = raw
+        var affix: AffixItem? = null
+        var kaomoji: String? = null
+    }
 
     /**
      * 每个 chunk 的分类，**整个流水线只跑一遍**（isCoupletLike 要数汉字、isIgnorable 要跑 URL 正则，
@@ -312,15 +395,23 @@ object KuchiguseEngine {
     private fun classifyChunks(chunks: List<String>, cfg: KuchiguseConfig): List<ChunkPlan> {
         val plans = ArrayList<ChunkPlan>(chunks.size)
         val hasPrefix = hasKind(cfg.affixes, AffixKind.PREFIX)
-        for (raw in chunks) {
+        val finalOnly = cfg.scope == Scope.LAST_SENTENCE
+        val last = if (finalOnly) chunks.indexOfLast { !isPunctPlaceholder(it) && trailingDecorStart(it.trim()) > 0 } else -1
+        for ((index, raw) in chunks.withIndex()) {
+            if (finalOnly && index != last) {
+                plans.add(ChunkPlan(raw, forced = false, ignored = true))
+                continue
+            }
             val text = raw.trim()
             val forced = cfg.antithesisEnabled && isCoupletLike(text)
-            val blockedByParticle = !hasPrefix && isSuffixBlockedByParticle(text, cfg)
-            val ignored = (!forced && isIgnorable(text, cfg)) || blockedByParticle
+            val suffixBlocked = cfg.suffixBlockKeywords.isNotEmpty() && blocksSuffix(sentenceCore(text), cfg)
+            val blocked = !hasPrefix && (suffixBlocked || isSuffixBlockedByParticle(text, cfg))
+            val ignored = (!forced && isIgnorable(text, cfg)) || blocked
             plans.add(
                 ChunkPlan(
                     raw = raw,
-                    forced = forced && !blockedByParticle,
+                    forced = forced && !blocked,
+                    suffixBlocked = suffixBlocked,
                     ignored = ignored,
                     dots = 0.0,
                     operable = !forced && !ignored && !isPunctPlaceholder(text) &&
@@ -387,30 +478,31 @@ object KuchiguseEngine {
         return plan.dots > 0 && Random.nextDouble() < plan.dots
     }
 
-    /** 发送和预览共用抽签范围、类型锁定和句尾波浪号规则。只有发送端的 pick 会更新计数。 */
-    private inline fun rewritePlans(
+    /** 发送与预览共用概率、词条和排版逻辑。只有实际发送会更新防复读计数。 */
+    private fun rewritePlans(
         plans: List<ChunkPlan>,
         cfg: KuchiguseConfig,
-        pick: (AffixKind?) -> AffixItem?,
-        emit: (ChunkPlan, AffixItem?, String) -> Unit,
+        counts: RewriteCounts?,
+        preview: Boolean,
     ) {
         val tildeAt = if (tailTildeEnabled(cfg)) plans.indexOfLast { it.operable } else -1
         var shared: AffixItem? = null
         var lockedKind: AffixKind? = null
-        for (i in plans.indices) {
-            val plan = plans[i]
-            if (!shouldProcess(plan)) {
-                emit(plan, null, plan.raw)
-                continue
-            }
-            val affix = shared ?: pick(lockedKind)
-            if (affix == null || affix.text.isEmpty()) {
-                emit(plan, null, plan.raw)
-                continue
-            }
+        for ((i, plan) in plans.withIndex()) {
+            if (!shouldProcess(plan)) continue
+            if (plan.suffixBlocked && (shared?.kind ?: lockedKind) == AffixKind.SUFFIX) continue
+            val kind = if (plan.suffixBlocked) AffixKind.PREFIX else lockedKind
+            val affix = shared ?: if (preview) pickWeighted(cfg.affixes, cfg.affixRepeatPenalty, kind)
+                else pickAffix(cfg.affixes, cfg.affixRepeatPenalty, kind)
+            if (affix == null || affix.text.isEmpty()) continue
             if (cfg.scope == Scope.WHOLE_MESSAGE) shared = affix
             else if (!cfg.allowPrefixSuffixTogether) lockedKind = affix.kind
-            emit(plan, affix, rewriteSentence(plan.raw, affix, cfg, tailTilde = i == tildeAt))
+            plan.result = rewriteSentence(plan, affix, cfg, tailTilde = i == tildeAt && !plan.suffixBlocked, counts)
+            if (counts != null) when (plan.affix?.kind) {
+                AffixKind.PREFIX -> counts.prefixes++
+                AffixKind.SUFFIX -> counts.suffixes++
+                null -> Unit
+            }
         }
     }
 
@@ -465,45 +557,16 @@ object KuchiguseEngine {
         return if (start >= 0) s.substring(start, anchor) else ""
     }
 
-    /**
-     * 假装机器人（中文）：末尾没标点就补一个句号。[cfg.lineEndsSentence] 关闭时只看整条最后一句
-     * （「你好。今天很好」→「你好。今天很好。」，句读处本来就带标点）；打开时下一个换行就算句尾。
-     * 末尾已有任何标点（含逗号分号）不动，末尾是链接或密钥也不动（加句号会改坏 URL）。
-     */
-    private fun addChinesePeriod(text: String, cfg: KuchiguseConfig): String {
-        if (text.isBlank()) return text
-        if (!cfg.lineEndsSentence) return addPeriodToLine(text, cfg)
-        val sb = StringBuilder(text.length + 8)
-        var lineStart = 0
-        while (lineStart <= text.length) {
-            var lineEnd = lineStart
-            while (lineEnd < text.length && text[lineEnd] != '\n' && text[lineEnd] != '\r') lineEnd++
-            sb.append(addPeriodToLine(text.substring(lineStart, lineEnd), cfg))
-            if (lineEnd >= text.length) break
-            if (text[lineEnd] == '\r' && lineEnd + 1 < text.length && text[lineEnd + 1] == '\n') {
-                sb.append("\r\n")
-                lineStart = lineEnd + 2
-            } else {
-                sb.append(text[lineEnd])
-                lineStart = lineEnd + 1
-            }
-        }
-        return sb.toString()
-    }
-
-    /** 给一行（或整条消息）的末尾补句号，条件不够就原样返回。 */
-    private fun addPeriodToLine(line: String, cfg: KuchiguseConfig): String {
-        if (line.isBlank()) return line
-        var end = line.length
-        while (end > 0 && line[end - 1].isWhitespace()) end--
-        if (end == 0) return line
-        // 末尾不是字（字母、数字、汉字）就说明用户已经敲了标点，或者收在表情、
-        // 引号、括号上——这些都不该再补，不然会出现「你好，。」这种。
-        if (!line[end - 1].isLetterOrDigit()) return line
-        val head = line.substring(0, end)
-        if (isIgnorable(head, cfg)) return line
-        if (endsProtected(head, cfg)) return line
-        return head + "。" + line.substring(end)
+    /** 按用户原来的句尾决定是否补标点，避免对口癖自身、链接、已有表情重复补符号。 */
+    private fun appendPeriod(raw: String, result: String, cfg: KuchiguseConfig): String {
+        val head = raw.trimEnd()
+        if (head.isEmpty() || !head.last().isLetterOrDigit()) return result
+        val period = cfg.botPeriod.ifBlank { "。" }
+        if (head.endsWith(period) || trailingDecorStart(head) < head.length ||
+            isIgnorable(head, cfg) || endsProtected(head, cfg)) return result
+        val end = result.trimEnd()
+        if (end.endsWith(period)) return result
+        return end + period + result.substring(end.length)
     }
 
     /**
@@ -534,16 +597,11 @@ object KuchiguseEngine {
      */
     private fun panguSpaces(text: String, cfg: KuchiguseConfig): String {
         if (text.length < 2) return text
-        val inUrl = BooleanArray(text.length)
-        if (cfg.ignoreUrl && mayContainUrl(text)) {
-            for (m in URL_REGEX.findAll(text)) {
-                for (i in m.range) inUrl[i] = true
-            }
-        }
+        val protected = protectedMask(text, cfg)
         val sb = StringBuilder(text.length + 8)
         sb.append(text[0])
         for (i in 1 until text.length) {
-            if (!inUrl[i] && !inUrl[i - 1] && panguNeedsSpace(text[i - 1], text[i])) sb.append(' ')
+            if (protected?.get(i) != true && protected?.get(i - 1) != true && panguNeedsSpace(text[i - 1], text[i])) sb.append(' ')
             sb.append(text[i])
         }
         return sb.toString()
@@ -593,12 +651,15 @@ object KuchiguseEngine {
      */
     private fun alreadyGlued(sentence: String, body: String, cfg: KuchiguseConfig): Boolean {
         if (sentence.isEmpty()) return false
+        // 自定义句末符号可以包含文字（如「啾！」）。二次处理也要看见它前面的口癖。
+        val periodBody = if (cfg.botChinesePeriod) stripTrailingDecor(cfg.botPeriod).first else ""
+        val stem = if (periodBody.isEmpty()) body else body.removeSuffix(periodBody).trimEnd()
         for (a in cfg.affixes) {
             val t = a.text
             if (t.isEmpty()) continue
-            if (sentence.startsWith(t) || body.endsWith(t) || sentence.endsWith(t)) return true
+            if (sentence.startsWith(t) || body.endsWith(t) || stem.endsWith(t) || sentence.endsWith(t)) return true
             val plain = stripTrailingDecor(t).first
-            if (plain.isNotEmpty() && plain != t && body.endsWith(plain)) return true
+            if (plain.isNotEmpty() && plain != t && (body.endsWith(plain) || stem.endsWith(plain))) return true
             if (plain.isEmpty()) {
                 val start = sentence.lastIndexOf(t)
                 if (start >= 0 && stripTrailingDecor(sentence.substring(start + t.length)).first.isBlank()) return true
@@ -626,31 +687,37 @@ object KuchiguseEngine {
      * 波浪号跟着口癖，没中签的句子不加。
      */
     private fun rewriteSentence(
-        raw: String,
+        plan: ChunkPlan,
         affix: AffixItem,
         cfg: KuchiguseConfig,
-        tailTilde: Boolean = false,
+        tailTilde: Boolean,
+        counts: RewriteCounts?,
     ): String {
-        val bodyStart = raw.indexOfFirst { !it.isWhitespace() }
-        val bodyEnd = raw.indexOfLast { !it.isWhitespace() } + 1
-        if (bodyStart < 0 || bodyEnd <= bodyStart) return raw
-        if (bodyStart == 0 && bodyEnd == raw.length) return transformSentence(raw, affix, cfg, tailTilde)
-        val body = raw.substring(bodyStart, bodyEnd)
-        return raw.substring(0, bodyStart) + transformSentence(body, affix, cfg, tailTilde) + raw.substring(bodyEnd)
+        val raw = plan.raw
+        val body = raw.trim()
+        if (body.isEmpty()) return raw
+        val result = transformSentence(body, plan, affix, cfg, tailTilde, counts)
+        if (body.length == raw.length) return result
+        val start = raw.indexOfFirst { !it.isWhitespace() }
+        return raw.substring(0, start) + result + raw.substring(start + body.length)
     }
 
     private fun transformSentence(
         sentence: String,
+        plan: ChunkPlan,
         affix: AffixItem,
         cfg: KuchiguseConfig,
         tailTilde: Boolean,
+        counts: RewriteCounts?,
     ): String {
-        val s = applyReplacements(sentence, cfg)
-        val (core, decor) = stripTrailingDecor(s)
+        val s = applyReplacements(sentence, cfg, counts)
+        val core = sentenceCore(s)
+        val decor = s.substring(core.length)
         if (core.isBlank() || alreadyGlued(s, core, cfg)) return s
         if (affix.kind == AffixKind.PREFIX) {
             // 句首就是链接或密钥的话，前缀贴上去等于改写了它，这个句子放弃。
             if (startsProtected(s, cfg)) return s
+            plan.affix = affix
             val glued = glueAffix(
                 s,
                 affix.text,
@@ -662,7 +729,7 @@ object KuchiguseEngine {
             return if (tailTilde) glued + TAIL_TILDE else glued
         }
         // 句末正好是链接或密钥，后缀不能贴上去。
-        if (endsProtected(core, cfg)) return s
+        if (endsProtected(core, cfg) || blocksSuffix(core, cfg)) return s
 
         // 句末语气词处理（如「你在干嘛呢？」「好累啊~」）。
         val targetBody = when (cfg.tailParticleMode) {
@@ -686,6 +753,8 @@ object KuchiguseEngine {
             }
         }
 
+        if (blocksSuffix(targetBody, cfg)) return s
+        plan.affix = affix
         // 波浪号紧跟口癖，也就是在句尾标点和 emoji 前面。用户自己敲的标点、表情留在原位。
         val glued = glueAffix(
             targetBody,
@@ -694,7 +763,9 @@ object KuchiguseEngine {
             spaceCjkLatin = cfg.panguMode != PanguMode.OFF,
             spaceLatinLatin = cfg.affixSpaceLatinLatin,
         )
-        return glued + (if (tailTilde) TAIL_TILDE else "") + decor
+        val extraTilde = tailTilde && !glued.endsWith("~") && !glued.endsWith("～") &&
+            !decor.startsWith("~") && !decor.startsWith("～")
+        return glued + (if (extraTilde) TAIL_TILDE else "") + decor
     }
 
     /**
@@ -706,12 +777,16 @@ object KuchiguseEngine {
         return s.substring(0, end) to s.substring(end)
     }
 
+    /** 把正文和表情间的空白留在口癖后面，例如「好呀 😂」替换为「好喵 😂」。 */
+    private fun sentenceCore(s: String): String = s.substring(0, trailingDecorStart(s)).trimEnd()
+
     private fun trailingDecorStart(s: String): Int {
         var end = s.length
         while (end > 0) {
             val textStart = TailDecorations.startBefore(s, end)
             if (textStart < end) {
                 end = textStart
+                while (end > 0 && isSpaceOrTab(s[end - 1])) end--
                 continue
             }
             val anchor = end - finalTerminatorLen(s, end)
@@ -722,8 +797,9 @@ object KuchiguseEngine {
                 val wrapped = TailDecorations.startBefore(s, punctEnd)
                 end = if (wrapped < punctEnd) wrapped else punctEnd - 1
             } else {
-                val emojiStart = trailingEmojiStart(s, end)
-                if (emojiStart == end) break
+                if (anchor != end) break
+                val emojiStart = trailingEmojiStart(s, punctEnd)
+                if (emojiStart == punctEnd) break
                 end = emojiStart
             }
         }
@@ -780,7 +856,7 @@ object KuchiguseEngine {
     private fun isSuffixBlockedByParticle(trimmedSentence: String, cfg: KuchiguseConfig): Boolean {
         if (cfg.tailParticleMode == TailParticleMode.OFF || trimmedSentence.isEmpty()) return false
         val s = applyReplacements(trimmedSentence, cfg)
-        val (core, _) = stripTrailingDecor(s)
+        val core = sentenceCore(s)
         if (core.isEmpty() || alreadyGlued(s, core, cfg)) return false
         val match = matchTailParticle(core, cfg) ?: return false
         return when (cfg.tailParticleMode) {
@@ -796,7 +872,7 @@ object KuchiguseEngine {
         var end = endExclusive
         while (end > 0) {
             val cp = text.codePointBefore(end)
-            if (!isEmojiCodePoint(cp)) break
+            if (!isEmojiCodePoint(cp) && cp != 0x200D) break
             end -= Character.charCount(cp)
         }
         return end
@@ -828,10 +904,48 @@ object KuchiguseEngine {
             cp == 0x00A9 || cp == 0x00AE
     }
 
-    private fun applyReplacements(text: String, cfg: KuchiguseConfig): String {
-        var s = text
-        for (r in cfg.replacements) if (r.from.isNotEmpty()) s = s.replace(r.from, r.to)
-        return s
+    /** 正文替换与整条盘古排版也要绕开受保护片段。无命中时不分配遮罩。 */
+    private fun protectedMask(text: String, cfg: KuchiguseConfig): BooleanArray? {
+        var mask: BooleanArray? = null
+        fun mark(start: Int, end: Int) {
+            val marked = mask ?: BooleanArray(text.length).also { mask = it }
+            marked.fill(true, start, end)
+        }
+        if (mayContainUrl(text)) linkRegex(cfg)?.findAll(text)?.forEach { mark(it.range.first, it.range.last + 1) }
+        if (cfg.ignoreRandomLike) forSecretTokens(text, ::mark)
+        return mask
+    }
+
+    private fun applyReplacements(text: String, cfg: KuchiguseConfig, counts: RewriteCounts? = null): String {
+        if (cfg.replacements.none { it.from.isNotEmpty() && it.from in text && it.from != it.to }) return text
+        val mask = protectedMask(text, cfg)
+        val end = trailingDecorStart(text)
+        fun replacePart(part: String): String {
+            var s = part
+            for (r in cfg.replacements) {
+                if (r.from.isEmpty() || r.from == r.to || r.from !in s) continue
+                if (counts != null) {
+                    var i = s.indexOf(r.from)
+                    while (i >= 0) {
+                        counts.replacements++
+                        i = s.indexOf(r.from, i + r.from.length)
+                    }
+                }
+                s = s.replace(r.from, r.to)
+            }
+            return s
+        }
+        if (mask == null) return replacePart(text.substring(0, end)) + text.substring(end)
+        return buildString(text.length) {
+            var first = 0
+            while (first < end) {
+                var until = first + 1
+                while (until < end && mask[until] == mask[first]) until++
+                if (mask[first]) append(text, first, until) else append(replacePart(text.substring(first, until)))
+                first = until
+            }
+            append(text, end, text.length)
+        }
     }
 
     /**
@@ -841,6 +955,7 @@ object KuchiguseEngine {
     fun splitSentences(text: String): List<String> {
         val chunks = mutableListOf<String>()
         val curBuf = StringBuilder()
+        var bodyEnd = -1
         var i = 0
         while (i < text.length) {
             val decorationEnd = TailDecorations.endAt(text, i)
@@ -851,16 +966,17 @@ object KuchiguseEngine {
             }
             if (isEmojiCodePoint(text.codePointAt(i))) {
                 val runEnd = emojiRunEnd(text, i)
-                val endsChunk = runEnd < text.length && !isChunkBoundary(text[runEnd]) &&
-                    TailDecorations.endAt(text, runEnd) == runEnd &&
-                    stripTrailingDecor(text.substring(runEnd)).first.isNotBlank()
-                if (endsChunk && curBuf.isNotEmpty()) {
-                    curBuf.append(text, i, runEnd)
+                // 整串一次走完，避免逐个表情反复扫描剩余文本或拆开 ZWJ 组合。
+                if (bodyEnd < 0) bodyEnd = sentenceCore(text).length
+                val endsChunk = curBuf.isNotEmpty() && runEnd < bodyEnd && !isChunkBoundary(text[runEnd]) &&
+                    TailDecorations.endAt(text, runEnd) == runEnd
+                curBuf.append(text, i, runEnd)
+                if (endsChunk) {
                     chunks.add(curBuf.toString())
                     curBuf.setLength(0)
-                    i = runEnd
-                    continue
                 }
+                i = runEnd
+                continue
             }
             val c = text[i]
             if (c == '.' || c == '．') {
@@ -1016,12 +1132,13 @@ object KuchiguseEngine {
     fun isIgnorable(sentence: String, cfg: KuchiguseConfig): Boolean {
         if (sentence.isBlank()) return true
         if (cfg.ignoreEmoji && isEmojiOnly(sentence)) return true
-        if (!cfg.ignoreUrl && !cfg.ignoreRandomLike) return false
+        if (cfg.strongIgnoreChineseOnly && !hasCjk(sentence)) return true
+        if (!cfg.ignoreUrl && !cfg.ignoreIpv4 && !cfg.ignoreRandomLike) return false
         var rest = sentence
         var masked = false
         // 遮罩惰性：扫到第一个匹配才建串，一个都没匹配上就返回同一引用，调用方靠 `!==` 判定。
-        if (cfg.ignoreUrl) {
-            val next = maskUrls(rest)
+        if (cfg.ignoreUrl || cfg.ignoreIpv4) {
+            val next = maskUrls(rest, cfg)
             if (next !== rest) {
                 rest = next
                 masked = true
@@ -1041,9 +1158,9 @@ object KuchiguseEngine {
     }
 
     /**
-     * 这段文本**可能**含链接吗？用来在跑 [URL_REGEX] 之前先挡掉绝大多数扫描。
+     * 这段文本**可能**含链接吗？用来在跑 [linkRegex] 之前先挡掉绝大多数扫描。
      *
-     * [URL_REGEX] 那个正则没有可用的字面前缀，每条分支都要逐位置试；而绝大多数聊天内容
+     * [linkRegex] 那个正则没有可用的字面前缀，每条分支都要逐位置试；而绝大多数聊天内容
      * （「今天天气不错啊」）压根没有任何链接，扫完什么也没得到，纯白花时间。
      *
      * 判据是**单方向的**：没有 `:` 也没有 `.` 时**一定**不含链接 —— 逐条看正则的分支，
@@ -1057,13 +1174,13 @@ object KuchiguseEngine {
 
     /**
      * URL 片段替换成空格；**一个都没匹配上就返回原串本身**（引用相同），调用方据此判断。语义同
-     * `URL_REGEX.replace(s, " ")`，区别只在扫几趟。
+     * `linkRegex.replace(s, " ")`，区别只在扫几趟。
      */
-    private fun maskUrls(s: String): String {
+    private fun maskUrls(s: String, cfg: KuchiguseConfig): String {
         if (!mayContainUrl(s)) return s
         var sb: StringBuilder? = null
         var copied = 0
-        for (m in URL_REGEX.findAll(s)) {
+        for (m in linkRegex(cfg)!!.findAll(s)) {
             if (sb == null) sb = StringBuilder(s.length)
             sb.append(s, copied, m.range.first)
             sb.append(' ')
@@ -1078,27 +1195,40 @@ object KuchiguseEngine {
     private fun maskSecretTokens(s: String): String {
         var sb: StringBuilder? = null
         var copied = 0
-        var i = 0
-        while (i < s.length) {
-            if (isTokenChar(s[i])) {
-                var j = i
-                while (j < s.length && isTokenChar(s[j])) j++
-                // token 内部没有空白（isTokenChar 不含空白），substring 出来就是
-                // isRandomLike 内部 trim 后拿到的那个 t，长度判断正好一致。
-                if (j - i >= 8 && isRandomLike(s.substring(i, j))) {
-                    if (sb == null) sb = StringBuilder(s.length)
-                    sb.append(s, copied, i)
-                    sb.append(' ')
-                    copied = j
-                }
-                i = j
-            } else {
-                i++
+        forSecretTokens(s) { start, end ->
+            val out = sb ?: StringBuilder(s.length).also { sb = it }
+            out.append(s, copied, start).append(' ')
+            copied = end
+        }
+        return sb?.append(s, copied, s.length)?.toString() ?: s
+    }
+
+    // 等号、冒号和空格不是普通 token 的一部分。先完整保护显式赋值和标明用途的短码。
+    private val namedSecret = Regex(
+        """(?i)(?<![a-z0-9_])(?:password|passwd|pwd|secret|token|api[_-]?key|access_token|refresh_token|authorization)[ \t]*[:=：][ \t]*(?:bearer[ \t]+)?[^\s，。！？；]+""" +
+            """|(?:验证码|取件码|提取码)[ \t]*(?:是|为|[:=：])?[ \t]*[a-zA-Z0-9-]{4,}"""
+    )
+
+    private inline fun forSecretTokens(s: String, visit: (Int, Int) -> Unit) {
+        var from = 0
+        if ('=' in s || ':' in s || '：' in s || '码' in s) {
+            for (m in namedSecret.findAll(s)) {
+                scanTokens(s, from, m.range.first, visit)
+                from = m.range.last + 1
+                visit(m.range.first, from)
             }
         }
-        sb ?: return s
-        sb.append(s, copied, s.length)
-        return sb.toString()
+        scanTokens(s, from, s.length, visit)
+    }
+
+    private inline fun scanTokens(s: String, from: Int, until: Int, visit: (Int, Int) -> Unit) {
+        var i = from
+        while (i < until) {
+            if (!isTokenChar(s[i])) { i++; continue }
+            val start = i++
+            while (i < until && isTokenChar(s[i])) i++
+            if (i - start >= 8 && isRandomLike(s.substring(start, i))) visit(start, i)
+        }
     }
 
     private fun isTokenChar(c: Char): Boolean =
@@ -1120,45 +1250,25 @@ object KuchiguseEngine {
      */
     private fun endsProtected(text: String, cfg: KuchiguseConfig): Boolean {
         if (text.isEmpty()) return false
-        if (cfg.ignoreUrl && mayContainUrl(text)) {
-            for (m in URL_REGEX.findAll(text)) {
+        if ((cfg.ignoreUrl || cfg.ignoreIpv4) && mayContainUrl(text)) {
+            for (m in linkRegex(cfg)!!.findAll(text)) {
                 if (m.range.last == text.length - 1) return true
             }
         }
-        if (cfg.ignoreRandomLike) {
-            val tail = trailingToken(text)
-            if (tail.length >= 8 && isRandomLike(tail)) return true
-        }
+        if (cfg.ignoreRandomLike) forSecretTokens(text) { _, end -> if (end == text.length) return true }
         return false
     }
 
     private fun startsProtected(text: String, cfg: KuchiguseConfig): Boolean {
         if (text.isEmpty()) return false
-        if (cfg.ignoreUrl && mayContainUrl(text)) {
+        if ((cfg.ignoreUrl || cfg.ignoreIpv4) && mayContainUrl(text)) {
             // 只问「有没有一段从 0 开始」，那就看**第一个**匹配就够：匹配从左往右给且互不
             // 重叠，首个不贴着 0 的话后面更不可能贴着 0。
-            val first = URL_REGEX.find(text)
+            val first = linkRegex(cfg)!!.find(text)
             if (first != null && first.range.first == 0) return true
         }
-        if (cfg.ignoreRandomLike) {
-            val head = leadingToken(text)
-            if (head.length >= 8 && isRandomLike(head)) return true
-        }
+        if (cfg.ignoreRandomLike) forSecretTokens(text) { start, _ -> return start == 0 }
         return false
-    }
-
-    private fun leadingToken(s: String): String {
-        if (s.isEmpty() || !isTokenChar(s[0])) return ""
-        var j = 0
-        while (j < s.length && isTokenChar(s[j])) j++
-        return s.substring(0, j)
-    }
-
-    private fun trailingToken(s: String): String {
-        if (s.isEmpty() || !isTokenChar(s[s.length - 1])) return ""
-        var i = s.length - 1
-        while (i >= 0 && isTokenChar(s[i])) i--
-        return s.substring(i + 1)
     }
 
     /**
@@ -1385,41 +1495,12 @@ object KuchiguseEngine {
          * 模式下每句各抽一次，界面那次独立的抽签对不上就会出现「加上了却没染色」。
          */
         val affix: AffixItem? = null,
+        val kaomoji: String? = null,
     )
 
-    /** 设置页逐句预览。抽取只读取发送历史，保底和排版与发送端共用。 */
-    fun previewChunks(text: String, cfg: KuchiguseConfig): List<ChunkPreview> {
-        if (!cfg.enabled) {
-            return splitSentences(text).map { ChunkPreview(it, 0.0, false, false, false, it) }
-        }
-        // 补句号是整条消息级的一步，先做完再切句，预览才不会和真正发出去的内容对不上。process() 跑
-        // 在 trim 过的文本上，预览必须从同一份文本出发，否则行数、空行和首尾空白会对不上。
-        val trimmed = text.trim()
-        if (trimmed.isEmpty()) return emptyList()
-        val periodText = if (cfg.botChinesePeriod) addChinesePeriod(trimmed, cfg) else trimmed
-        val rawChunks = splitSentences(periodText)
-        // 屏蔽词是整条消息的闸门：process() 命中就直接放弃，预览也得如实显示不处理，
-        // 不然会给一条实际根本不会改动的内容上色。
-        if (hitsBlockKeyword(trimmed, cfg)) {
-            return rawChunks.map { ChunkPreview(it, 0.0, false, true, false, it) }
-        }
-        val affixList = cfg.affixes.takeIf { it.isNotEmpty() }
-            ?: return rawChunks.map { ChunkPreview(it, 0.0, false, false, false, it) }
-        val classified = classifyChunks(rawChunks, cfg)
-        val hasForcedCouplet = classified.any { it.forced }
-        val poolProb = poolProbability(cfg, classified, trimmed, hasForcedCouplet)
-        if (!hasForcedCouplet && Random.nextDouble() >= poolProb) {
-            return classified.map { plan ->
-                ChunkPreview(plan.raw, if (plan.ignored) 0.0 else poolProb, false, plan.ignored, false, plan.raw)
-            }
-        }
-        finishPlans(classified, cfg, poolProb)
-        return buildList(classified.size) {
-            rewritePlans(classified, cfg, { kind -> pickWeighted(affixList, cfg.affixRepeatPenalty, kind) }) { plan, affix, result ->
-                val hit = result != plan.raw
-                add(ChunkPreview(plan.raw, plan.dots, plan.forced, plan.ignored, hit, result, if (hit) affix else null))
-            }
-        }
+    /** 预览用同一条改写路径，只读发送历史，不记录统计。 */
+    fun previewChunks(text: String, cfg: KuchiguseConfig): List<ChunkPreview> = buildList {
+        rewrite(text, cfg, allowKaomoji = true, counts = null, previews = this)
     }
 
     /**
@@ -1489,4 +1570,19 @@ object KuchiguseEngine {
 internal fun <K, V> MutableMap<K, V?>.cachedDraw(key: K, draw: () -> V?): V? {
     if (containsKey(key)) return get(key)
     return draw().also { put(key, it) }
+}
+
+/** 只在用户启用统计时分配。记录实际写入的变化，不带会话信息和正文。 */
+internal class RewriteCounts {
+    var prefixes = 0
+    var suffixes = 0
+    var replacements = 0
+    var kaomoji = 0
+
+    fun add(other: RewriteCounts) {
+        prefixes += other.prefixes
+        suffixes += other.suffixes
+        replacements += other.replacements
+        kaomoji += other.kaomoji
+    }
 }

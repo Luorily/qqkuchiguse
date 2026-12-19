@@ -809,8 +809,12 @@ private class Memo(
         return null
     }
 
-    // computeIfAbsent 而不是 getOrPut：后者在并发下会重复构建整个取值器表。
-    private fun extractorOf(cls: Class<*>): Extractor = extractorCache.computeIfAbsent(cls) {
+    // Legacy 仍支持 Android 6。缓存未命中时再同步构建，避免依赖 API 24 的 computeIfAbsent。
+    private fun extractorOf(cls: Class<*>): Extractor = extractorCache[cls] ?: synchronized(extractorCache) {
+        extractorCache.getOrPut(cls) { buildExtractor(cls) }
+    }
+
+    private fun buildExtractor(cls: Class<*>): Extractor {
         val all = runCatching { cls.allFieldsUpTo() }.getOrDefault(emptyList())
         val methods = runCatching { cls.methods.toList() }.getOrDefault(emptyList())
         // 必须放开访问权限：AIOContact 的字段都是 private，声明类本身也是包内可见，
@@ -822,7 +826,7 @@ private class Memo(
         // 存的就是这些 Field 对象，accessible 状态跟着对象一起留着，读的时候直接 get。
         for (f in all) runCatching { f.isAccessible = true }
         for (m in methods) runCatching { m.isAccessible = true }
-        Extractor(
+        return Extractor(
             all = all,
             getters = methods.filter { m ->
                 m.parameterTypes.isEmpty() &&

@@ -18,6 +18,7 @@ class TailParticleEngineTest {
 
     private val baseCfg = KuchiguseConfig(
         enabled = true,
+        kaomojiEnabled = false,
         probabilityExpr = "1",
         maxLength = 1,
         stability = 1.0,

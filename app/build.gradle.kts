@@ -28,13 +28,14 @@ android {
         applicationId = "io.github.fnyoat.qqkuchiguse"
         minSdk = 23
         targetSdk = 35
-        versionCode = gitCommitCount()
+        // 与上游相同，用主版本占高位，避免仓库历史压缩或本地测试版导致无法升级。
+        versionCode = 10_000 + gitCommitCount()
         // versionName 必须保持干净（只含数字和点），不能带空格、括号或分支名。
         // LSPosed 模块索引（Xposed-Modules-Repo）会用清单里的 versionCode-versionName
         // 拼出对外的 release tag，形如 100-1.0；任何额外字符都会让它建不出 tag，
         // 表现为 release 被 bot 反复打成 draft。
         // About 面板会把 versionName 和 versionCode 一起显示出来。
-        versionName = "1.2.0"
+        versionName = "1.3.0"
     }
 
     // BuildConfig 里要带 versionName：关于页在 QQ 进程里读不到模块的 PackageInfo
@@ -94,6 +95,8 @@ android {
         }
     }
 
+    packaging.resources.excludes += setOf("**/*.kotlin_builtins", "kotlin-tooling-metadata.json")
+
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_11
         targetCompatibility = JavaVersion.VERSION_11
@@ -111,6 +114,8 @@ android {
 dependencies {
     // 共享：单元测试
     testImplementation("junit:junit:4.13.2")
+    // Android 的本地单测桩没有 JSON 实现。仅在 JVM 测试中使用，不打入 APK。
+    testImplementation("org.json:json:20240303")
 
     // legacy 风味：经典 Xposed 模块 API（仅编译期，运行时由框架提供）。
     // 官方坐标 de.robv.android.xposed:api:82（JCenter/Bintray 已下线，经官方 gh-pages Maven 布局获取）。

@@ -34,6 +34,7 @@ import io.github.fnyoat.qqkuchiguse.hook.KuchiguseCore
 import io.github.fnyoat.qqkuchiguse.hook.Reflect
 import io.github.fnyoat.qqkuchiguse.hook.SessionKeys
 import io.github.fnyoat.qqkuchiguse.hook.SessionTracker
+import io.github.fnyoat.qqkuchiguse.ui.SettingsUi
 import java.io.File
 import java.lang.ref.WeakReference
 import org.json.JSONObject
@@ -209,7 +210,7 @@ object FloatController {
         if (!icon.isAttachedToWindow) return
         try {
             val cfg = readConfig(activity)
-            icon.setImageDrawable(roundIconDrawable(cfg.floatAlpha, cfg.enabledForSession(mCurrentSessionKey, currentIsGroup())))
+            icon.setImageDrawable(roundIconDrawable(cfg, cfg.enabledForSession(mCurrentSessionKey, currentIsGroup())))
         } catch (t: Throwable) { Log.e(TAG, "refreshBallColor failed", t) }
     }
 
@@ -245,7 +246,7 @@ object FloatController {
         val density = activity.resources.displayMetrics.density
         fun dp(v: Int) = (v * density).toInt()
         try {
-            icon.setImageDrawable(roundIconDrawable(cfg.floatAlpha, cfg.enabledForSession(mCurrentSessionKey, currentIsGroup())))
+            icon.setImageDrawable(roundIconDrawable(cfg, cfg.enabledForSession(mCurrentSessionKey, currentIsGroup())))
             val side = dp(cfg.floatSizeDp)
             if (lp.width != side || lp.height != side) {
                 lp.width = side; lp.height = side; wm.updateViewLayout(icon, lp)
@@ -305,7 +306,7 @@ object FloatController {
 
         val icon = ImageView(activity).apply {
             val cfg = readConfig(activity)
-            setImageDrawable(roundIconDrawable(cfg.floatAlpha, cfg.enabledForSession(mCurrentSessionKey, currentIsGroup())))
+            setImageDrawable(roundIconDrawable(cfg, cfg.enabledForSession(mCurrentSessionKey, currentIsGroup())))
             setOnTouchListener { _, event -> onIconTouch(event) }
             setOnClickListener { showPanel(activity) }
             adjustViewBounds = false
@@ -460,7 +461,8 @@ object FloatController {
         val textColor = if (isNight) 0xFFE6E7E9.toInt() else 0xFF212121.toInt()
         val hintColor = if (isNight) 0xFF9AA0A8.toInt() else 0xFF9AA0A8.toInt()
         val rowBg = if (isNight) 0xFF2A2D31.toInt() else 0xFFFFFFFF.toInt()
-        val onColor = 0xFF34C759.toInt(); val offColor = 0xFFFF3B30.toInt()
+        val onColor = if (cfg.themeColor == 0) 0xFF34C759.toInt() else SettingsUi.customAccent(cfg.themeColor, isNight)
+        val offColor = 0xFFFF3B30.toInt()
 
         val root = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL; setPadding(dp(20), dp(18), dp(20), dp(14))
@@ -536,6 +538,11 @@ object FloatController {
             val ok = setFieldLocal(context, "enabled", checked)
             if (ok) refreshBallColor() else toast("写入失败"); ok
         })
+        root.addView(toggleRow("句尾颜文字", "全局开关，只影响随机追加的颜文字", cfg.kaomojiEnabled) { checked ->
+            val ok = setFieldLocal(context, "kaomoji", checked)
+            if (!ok) toast("写入失败")
+            ok
+        })
         root.addView(sectionLabel("当前会话"))
         val isGroup = currentIsGroup()
         val sessionRow = when (sessionKey) {
@@ -605,13 +612,17 @@ object FloatController {
         }
     }
 
-    private fun roundIconDrawable(alpha: Float, active: Boolean): android.graphics.drawable.Drawable {
-        // 只换色相，不换不透明度：红绿都保持 floatAlpha 的玻璃感，否则一切到
-        // 红色就变成实心圆，看起来像换了另一个控件。
-        val color: Long = if (active) 0xFF34C759L else 0xFFFF3B30L
-        val a = (255 * alpha.coerceIn(0f, 1f)).toInt() shl 24
-        val circleColor = ((color and 0x00FFFFFFL) or a.toLong()).toInt()
-        return GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(circleColor) }
+    private fun roundIconDrawable(cfg: KuchiguseConfig, active: Boolean): android.graphics.drawable.Drawable {
+        val color = when {
+            !active -> 0xFFFF3B30.toInt()
+            cfg.themeColor != 0 -> cfg.themeColor
+            else -> 0xFF34C759.toInt()
+        }
+        val alpha = (255 * cfg.floatAlpha.coerceIn(0f, 1f)).toInt() shl 24
+        return GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+            setColor((color and 0x00FFFFFF) or alpha)
+        }
     }
 
     /** 反射 ActivityThread.mActivities 获取当前顶层未暂停 Activity。 */
@@ -636,6 +647,7 @@ object FloatController {
         val cfg = readConfig(context)
         val saved = when (field) {
             "enabled" -> cfg.copy(enabled = enabled)
+            "kaomoji" -> cfg.copy(kaomojiEnabled = enabled)
             "ignore_url" -> cfg.copy(ignoreUrl = enabled)
             "ignore_emoji" -> cfg.copy(ignoreEmoji = enabled)
             "ignore_random" -> cfg.copy(ignoreRandomLike = enabled)

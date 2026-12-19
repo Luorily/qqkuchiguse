@@ -55,10 +55,12 @@ object QqSettingsInjector {
 
     private const val TAG = "KuchiguseSettingHook"
 
+    private const val MAIN_SETTINGS_FRAGMENT = "com.tencent.mobileqq.setting.main.MainSettingFragment"
+    private const val SETTINGS_PROVIDER_BASE = "com.tencent.mobileqq.setting.processor.SettingConfigProvider"
     private val CONFIG_PROVIDERS = arrayOf(
         "com.tencent.mobileqq.setting.main.NewSettingConfigProvider",
         "com.tencent.mobileqq.setting.main.MainSettingConfigProvider",
-        "com.tencent.mobileqq.setting.main.MainSettingFragment",
+        MAIN_SETTINGS_FRAGMENT,
     )
     private const val QUI_LIST_ADAPTER = "com.tencent.mobileqq.widget.listitem.QUIListItemAdapter"
     private const val QQ_SETTING_ACTIVITY = "com.tencent.mobileqq.activity.QQSettingSettingActivity"
@@ -96,12 +98,19 @@ object QqSettingsInjector {
     }
 
     fun findConfigProviderMethods(loader: ClassLoader): List<Method> {
+        val fragment = runCatching { Class.forName(MAIN_SETTINGS_FRAGMENT, false, loader) }.getOrNull()
+        val provider = runCatching { Class.forName(SETTINGS_PROVIDER_BASE, false, loader) }.getOrNull()
+        if (fragment != null && provider != null) {
+            val builders = runCatching { mainSettingsBuilders(fragment, provider) }.getOrDefault(emptyList())
+            if (builders.isNotEmpty()) return builders
+        }
+
         val candidateClasses = LinkedHashSet<Class<*>>()
         for (clsName in CONFIG_PROVIDERS) {
             runCatching { Class.forName(clsName, false, loader) }.getOrNull()?.let { cls ->
                 candidateClasses.add(cls)
                 // 沿 MainSettingFragment 继承链与成员变量自动发现可能被 R8 混淆改名的 ConfigProvider 类
-                var sup = cls.superclass
+                var sup: Class<*>? = cls.superclass
                 while (sup != null && sup.name.startsWith("com.tencent.mobileqq.setting")) {
                     candidateClasses.add(sup)
                     sup = sup.superclass
@@ -140,6 +149,26 @@ object QqSettingsInjector {
             }
         }
         return methods
+    }
+
+    // 9.3.90 的设置 Fragment 直接持有具体 provider。通过基类的抽象契约定位实现，
+    // 避免在加载主设置时解析整个 Fragment 继承链及设置包中其它页面的依赖。
+    internal fun mainSettingsBuilders(fragment: Class<*>, provider: Class<*>): List<Method> {
+        val builder = provider.declaredMethods.singleOrNull {
+            Modifier.isAbstract(it.modifiers) && it.parameterTypes.contentEquals(arrayOf(Context::class.java)) &&
+                List::class.java.isAssignableFrom(it.returnType)
+        } ?: return emptyList()
+        return fragment.declaredFields.asSequence()
+            .filter { !Modifier.isStatic(it.modifiers) }
+            .map { it.type }
+            .filter { !Modifier.isAbstract(it.modifiers) && provider.isAssignableFrom(it) }
+            .mapNotNull { type ->
+                type.getMethod(builder.name, Context::class.java).takeIf {
+                    !Modifier.isAbstract(it.modifiers) && List::class.java.isAssignableFrom(it.returnType)
+                }
+            }
+            .distinct()
+            .toList()
     }
 
     fun findQuiAdapterTargets(loader: ClassLoader): List<Member> {

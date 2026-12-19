@@ -6,7 +6,7 @@
 package io.github.fnyoat.qqkuchiguse
 
 import android.app.Application
-import android.content.Context
+import android.app.Instrumentation
 import android.content.Intent
 import android.os.Bundle
 import android.util.Log
@@ -17,6 +17,8 @@ import de.robv.android.xposed.callbacks.XC_LoadPackage
 import io.github.fnyoat.qqkuchiguse.config.ConfigBridge
 import io.github.fnyoat.qqkuchiguse.hook.KuchiguseCore
 import io.github.fnyoat.qqkuchiguse.hook.KuchiguseCore.TAG
+import io.github.fnyoat.qqkuchiguse.hook.QqHostStartup
+import io.github.fnyoat.qqkuchiguse.hook.QqSendMsg
 import io.github.fnyoat.qqkuchiguse.hook.QqSettingsInjector
 import io.github.fnyoat.qqkuchiguse.hook.Reflect
 import java.lang.reflect.Method
@@ -31,156 +33,35 @@ import java.lang.reflect.Method
  * （`LoadedApk.getClassLoader` 内部），此时**不能** findClass/hook QQ 的类——
  * 在主线程上强制加载+校验 MsgService / InputDraftVMDelegate / ChatPie 会抢在
  * QQ 自己的 dex 后台准备之前，把冷启动拖慢好几秒。所以这里只挂一个
- * `Application.onCreate`，真正的安装挪到 onCreate 之后的后台线程。
+ * `Instrumentation.callApplicationOnCreate`，真正的安装挪到 onCreate 之后的后台线程。
  */
 class KuchiguseModuleEntry : de.robv.android.xposed.IXposedHookLoadPackage {
 
-    private var hostLoader: ClassLoader? = null
-
-    /** `Application.onCreate` 挂一次就够：同机上别的模块可能重复触发它。 */
-    @Volatile
-    private var startupHooked = false
-
-    /** 启动初始化（读配置 + 生命周期回调 + 起安装线程）每进程只跑一次。 */
-    @Volatile
-    private var startupDone = false
-
-    /** hook 安装每进程只跑一次。 */
-    @Volatile
-    private var hooksInstalled = false
-
     override fun handleLoadPackage(lpparam: XC_LoadPackage.LoadPackageParam) {
-        if (lpparam.packageName != ConfigBridge.HOST_PACKAGE) {
-            return
-        }
-        hostLoader = lpparam.classLoader
-        KuchiguseCore.setProcessName(currentProcessName())
+        if (lpparam.packageName != ConfigBridge.HOST_PACKAGE) return
+        KuchiguseCore.setProcessName(lpparam.processName)
         Log.i(TAG, "loaded in ${KuchiguseCore.processName}")
-        synchronized(this) {
-            if (startupHooked) return
-            startupHooked = true
-        }
-        hookApplicationStartup()
-    }
-
-    private fun currentProcessName(): String {
-        return try {
-            val pid = android.os.Process.myPid()
-            val stream = java.io.FileInputStream("/proc/$pid/cmdline")
-            val name = stream.readBytes().toString(Charsets.UTF_8).trim { it <= ' ' || it == '\u0000' }
-            stream.close()
-            name.ifEmpty { "unknown" }
-        } catch (t: Throwable) {
-            "unknown"
-        }
-    }
-
-    /**
-     * 挂在宿主 `Application.onCreate` 上（handleLoadPackage 阶段
-     * currentApplication() 还是 null，会抛 "no current application"）。
-     *
-     * onCreate 之后：
-     *  - 读一次配置写进内存缓存（之后每条消息只读缓存，手动同步才回磁盘）；
-     *  - 注册 ActivityLifecycleCallbacks（驱动悬浮球跟随聊天界面）；
-     *  - 把找类/装 hook 的重活丢到**后台线程**，不与 QQ 冷启动抢主线程。
-     */
-    private fun hookApplicationStartup() {
-        try {
-            XposedBridge.hookAllMethods(
-                Application::class.java,
-                "onCreate",
-                object : XC_MethodHook() {
-                    override fun afterHookedMethod(param: MethodHookParam) {
-                        val app = param.thisObject as? Application ?: return
-                        synchronized(this@KuchiguseModuleEntry) {
-                            if (startupDone) return
-                            startupDone = true
-                        }
-                        KuchiguseCore.bind(app, KuchiguseCore.processName)
-                        if (KuchiguseCore.processName == ConfigBridge.HOST_PACKAGE) {
-                            hostLoader?.let { ActProxy.install(app, it) }
-                            hookActivityTakeover()
-                        } else {
-                            Log.i(TAG, "skip ActProxy in ${KuchiguseCore.processName}")
-                        }
-                        try {
-                            val cfg = ConfigBridge.loadIntoCache(app)
-                            Log.i(
-                                TAG,
-                                "config loaded at process start: enabled=${cfg.enabled} " +
-                                    "affixes=${cfg.affixes.size} scope=${cfg.scope}",
-                            )
-                        } catch (t: Throwable) {
-                            Log.w(TAG, "config preload failed", t)
-                        }
-                        try {
-                            app.registerActivityLifecycleCallbacks(HostLifecycleCallbacks())
-                        } catch (t: Throwable) {
-                            Log.w(TAG, "registerActivityLifecycleCallbacks failed", t)
-                        }
-                        val t = Thread({
-                            try {
-                                installHooks()
-                            } catch (t2: Throwable) {
-                                Log.e(TAG, "installHooks failed", t2)
-                            }
-                        }, "kuchiguse-install")
-                        t.isDaemon = true
-                        t.start()
-                    }
-                },
-            )
-        } catch (t: Throwable) {
-            Log.e(TAG, "hook Application.onCreate failed", t)
-        }
-    }
-
-    /** 重活：找类 + 装 hook。在后台线程执行，不占 QQ 启动主线程。 */
-    private fun installHooks() {
-        synchronized(this) {
-            if (hooksInstalled) return
-            hooksInstalled = true
-        }
-        val loader = hostLoader ?: return
-        val isMain = KuchiguseCore.isMainProcess()
-        try {
-            val msgService = XposedHelpers.findClass(
-                "com.tencent.qqnt.kernel.api.impl.MsgService",
-                loader,
-            )
-            val sendMsg = XposedHelpers.findMethodExact(
-                msgService,
-                "sendMsg",
-                Long::class.java,
-                contactClass(loader),
-                java.util.ArrayList::class.java,
-                java.util.HashMap::class.java,
-                XposedHelpers.findClass(
-                    "com.tencent.qqnt.kernel.nativeinterface.IOperateCallback",
-                    loader,
-                ),
-            )
-            XposedBridge.hookMethod(sendMsg, object : XC_MethodHook() {
-                override fun beforeHookedMethod(param: MethodHookParam) {
-                    val args = param.args
-                    val contact = if (args.size >= 2) args[1] else null
-                    // Do NOT update session key from sendMsg; only VM/ChatPie paths update it
-                    KuchiguseCore.applyToSendMsgArgs(args.toList(), contact)
-                }
-
-                override fun afterHookedMethod(param: MethodHookParam) {
-                }
-            })
-            Log.i(TAG, "sendMsg hooked in ${KuchiguseCore.processName}")
-
-            if (isMain) {
-                hookQqSettingsEntry(loader)
-                hookChatLifecycle(loader)
+        val dispatch = Instrumentation::class.java.getDeclaredMethod("callApplicationOnCreate", Application::class.java)
+        XposedBridge.hookMethod(dispatch, object : XC_MethodHook() {
+            override fun afterHookedMethod(param: MethodHookParam) {
+                if (param.hasThrowable()) return
+                val app = param.args[0] as Application
+                QqHostStartup.afterApplicationCreate(
+                    app, ::hookActivityTakeover, ::hookSendMsg, ::hookQqSettingsEntry, ::hookChatLifecycle,
+                )
             }
-        } catch (t: Throwable) {
-            // Do not crash the host QQ process when the hook fails.
-            Log.e(TAG, "hook install failed", t)
-        }
+        })
+    }
+
+    private fun hookSendMsg(loader: ClassLoader) {
+        val sendMsg = QqSendMsg.resolve(loader)
+        XposedBridge.hookMethod(sendMsg, object : XC_MethodHook() {
+            override fun beforeHookedMethod(param: MethodHookParam) {
+                val args = param.args
+                KuchiguseCore.applyToSendMsgArgs(args.toList(), args[1])
+            }
+        })
+        Log.i(TAG, "sendMsg hooked in ${KuchiguseCore.processName}")
     }
 
     private fun hookActivityTakeover() {
@@ -465,42 +346,6 @@ class KuchiguseModuleEntry : de.robv.android.xposed.IXposedHookLoadPackage {
             }
         } catch (t: Throwable) {
             Log.w(TAG, "SplashActivity.onResume hook failed", t)
-        }
-    }
-
-    private fun contactClass(loader: ClassLoader): Class<*> {
-        return try {
-            XposedHelpers.findClass("com.tencent.qqnt.kernelpublic.nativeinterface.Contact", loader)
-        } catch (t: Throwable) {
-            XposedHelpers.findClass("com.tencent.qqnt.kernel.nativeinterface.Contact", loader)
-        }
-    }
-
-    /**
-     * 宿主 Activity 生命周期：每次 resume 让悬浮球刷新一次外观/重新附着。
-     * 设置页在另一个进程，改完配置回来时靠这个把新配置显示到气泡上。
-     */
-    private inner class HostLifecycleCallbacks : Application.ActivityLifecycleCallbacks {
-        override fun onActivityResumed(activity: android.app.Activity) {
-            KuchiguseCore.onHostActivityResumed(activity)
-        }
-
-        override fun onActivityCreated(activity: android.app.Activity, savedInstanceState: android.os.Bundle?) {
-        }
-
-        override fun onActivityStarted(activity: android.app.Activity) {
-        }
-
-        override fun onActivityPaused(activity: android.app.Activity) {
-        }
-
-        override fun onActivityStopped(activity: android.app.Activity) {
-        }
-
-        override fun onActivitySaveInstanceState(activity: android.app.Activity, outState: android.os.Bundle) {
-        }
-
-        override fun onActivityDestroyed(activity: android.app.Activity) {
         }
     }
 

@@ -19,6 +19,8 @@
     <string name="tester_placeholder">输入句子试试效果，例如：你在干嘛呢？今晚去网吧！</string>
     <string name="tester_run">预览效果</string>
     <string name="tester_cancel">还原原文</string>
+    <string name="kaomoji_rate">"出现概率  %1$d%%"</string>
+    <string name="kaomoji_count">%1$d 个</string>
 
     <string name="general_section">核心开关</string>
     <string name="enable_module">模块总开关</string>
@@ -134,12 +136,12 @@
     <string name="affix_space_latin_latin_label">英文与英文接缝补空格</string>
     <string name="affix_space_latin_latin_hint">口癖和正文两侧均为拉丁字母时补空格，防止 cat + meow 粘连</string>
     <string name="affix_space_neither_hint">纯中文相接或相邻标点处不会插入多余空格。</string>
-    <string name="bot_chinese_period_label">人机模式（句末自动补句号）</string>
-    <string name="bot_chinese_period_hint">末尾无标点时自动补中文句号「。」，链接与口令结尾不补</string>
+    <string name="bot_chinese_period_label">句末自动补符号</string>
+    <string name="bot_chinese_period_hint">末尾无标点时补上指定符号，默认补「。」。链接与口令结尾不补</string>
     <string name="affix_tail_tilde_label">句尾口癖跟波浪号「~」</string>
-    <string name="affix_tail_tilde_hint">给最后一句命中的口癖后追加「~」（开启人机句号时自动关闭）</string>
-    <string name="line_ends_sentence_label">多行消息每行均补句号</string>
-    <string name="line_ends_sentence_hint">配合人机模式：开启后每个换行前均视作句尾补句号</string>
+    <string name="affix_tail_tilde_hint">给最后一句命中的口癖追加「~」，开启自动补符号时停用</string>
+    <string name="line_ends_sentence_label">多行消息每行均补符号</string>
+    <string name="line_ends_sentence_hint">开启自动补符号后，将每行末尾也视作句尾</string>
     <string name="affix_empty">暂未添加口癖，点击下方按钮新增一条。</string>
     <string name="add_affix">+ 添加前后缀口癖</string>
     <string name="edit_affix">编辑口癖条目</string>
@@ -165,7 +167,7 @@
     <string name="ignore_note">自动保护消息中的网址链接与敏感口令，避免拼接后缀导致链接或密钥失效。</string>
     <string name="ignore_url">保护网址链接（URL）</string>
     <string name="ignore_emoji">跳过纯 Emoji 表情句</string>
-    <string name="ignore_random">保护密钥 / Token / 长随机串</string>
+    <string name="ignore_random">保护密钥、随机串和验证码等短码</string>
 
     <string name="image_desc_section">图片与表情外显口癖</string>
     <string name="image_desc_affix_hint">修改会话列表里图片和表情的外显文案（如「[图片]」→「[图片喵]」），不覆盖手动输入的图文说明。</string>

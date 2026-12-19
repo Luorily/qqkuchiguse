@@ -12,9 +12,8 @@ import io.github.fnyoat.qqkuchiguse.config.KuchiguseConfig
 object SessionKeys {
     private val UID_PREFIX = "u_"
 
-    private var lastIn: KuchiguseConfig? = null
-    private var lastGeneration = -1L
-    private var lastOut: KuchiguseConfig? = null
+    private class Cached(val input: KuchiguseConfig, val generation: Long, val output: KuchiguseConfig)
+    @Volatile private var last: Cached? = null
 
     /**
      * 判定/显示用的配置。行为和传进来的完全一样，只是老条目被换成了号码。
@@ -22,15 +21,13 @@ object SessionKeys {
      * 这个结果只用来判定，**不直接写盘**；用户下一次从面板或名单页改动配置时，
      * 迁移后的值会跟着写回去，迁移就自然完成了。
      */
-    @Synchronized
     fun effective(cfg: KuchiguseConfig): KuchiguseConfig {
         if (!cfg.hasAnyList()) return cfg
         val generation = UinLookup.generation.get()
-        if (cfg === lastIn && generation == lastGeneration) return lastOut!!
+        val hit = last
+        if (hit != null && cfg === hit.input && generation == hit.generation) return hit.output
         val migrated = migrate(cfg)
-        lastIn = cfg
-        lastGeneration = generation
-        lastOut = migrated
+        last = Cached(cfg, generation, migrated)
         return migrated
     }
 

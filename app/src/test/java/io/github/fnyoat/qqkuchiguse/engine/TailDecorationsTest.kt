@@ -14,7 +14,7 @@ import org.junit.Assert.assertNull
 import org.junit.Test
 
 class TailDecorationsTest {
-    private val cfg = KuchiguseConfig(maxLength = 1, tailParticleMode = TailParticleMode.REPLACE)
+    private val cfg = KuchiguseConfig(maxLength = 1, tailParticleMode = TailParticleMode.REPLACE, kaomojiEnabled = false)
 
     @Test
     fun preservesCommonSuffixesInSendAndPreview() {

@@ -5,13 +5,17 @@
  */
 package io.github.fnyoat.qqkuchiguse.engine
 
+import io.github.fnyoat.qqkuchiguse.config.KaomojiCatalog
+
 /** 聊天句尾的文字表情。按首尾字符索引，分句和后缀落点使用同一份词表。 */
 internal object TailDecorations {
     private val tokens = buildList {
+        addAll(KaomojiCatalog.faces)
         addAll(listOf(
             "orz", "otl", "otz", "囧rz", "QAQ", "QwQ", "QvQ", "QωQ",
             "TAT", "TvT", "TwT", "TωT", "OwO", "OvO", "UwU", "awa", "XD",
             "T_T", "T^T", "T.T", "^_^", "^ω^", ">_<", ">.<", "=_=", "-_-",
+            ":)", ":-)", ":D", ":-D", ":(", ":-(", ":P", ":-P", "^o^", "(｡･ω･｡)", "(=^･ω･^=)",
             ";_;", "O_O", "0_0", "（＾ω＾）", "(＾ω＾)", "(≧▽≦)", "（≧▽≦）",
             "(つд⊂)", "（つд⊂）", "(╯°□°）╯︵ ┻━┻", "_(:з」∠)_", "_(:3」∠)_",
             ".jpeg", ".jpg", ".png", ".gif", ".webp", ".bmp", ".mp4", ".avi",
@@ -42,6 +46,7 @@ internal object TailDecorations {
 
     private fun matches(text: String, start: Int, token: String, end: Int): Boolean {
         if (start < 0 || !text.regionMatches(start, token, 0, token.length, ignoreCase = true)) return false
+        if (token in KaomojiCatalog.moods) return true
         // 英文单词、域名、路径和数字编号内部的同形片段属于正文。
         if ((token.first().isLetterOrDigit() || token.first() == '.') &&
             start > 0 && asciiWord(text[start - 1])) return false
