@@ -7,7 +7,15 @@ package io.github.fnyoat.qqkuchiguse.config
 
 import io.github.fnyoat.qqkuchiguse.config.Mood.*
 
-internal enum class Mood { NEUTRAL, HAPPY, SLEEPY, SAD, CURIOUS, SHY, WAVE }
+enum class Mood(val title: String, val defaultSuffix: String) {
+    NEUTRAL("日常", "喵"),
+    HAPPY("开心", "喵～"),
+    SLEEPY("困倦", "喵…"),
+    SAD("委屈", "呜喵"),
+    CURIOUS("好奇", "喵？"),
+    SHY("害羞", "喵呜"),
+    WAVE("招呼", "喵～"),
+}
 
 /** 原样保留组合符号和内部空格。按用户给出的顺序排列，重复的第 34、35 项只留一次。 */
 internal object KaomojiCatalog {

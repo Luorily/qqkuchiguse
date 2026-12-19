@@ -1,6 +1,8 @@
 package io.github.fnyoat.qqkuchiguse.hook
 
 import io.github.fnyoat.qqkuchiguse.config.KuchiguseConfig
+import io.github.fnyoat.qqkuchiguse.config.ChatTarget
+import io.github.fnyoat.qqkuchiguse.config.ChatStyle
 
 /**
  * 判定前把四份名单里「号码化之前写进去的 `u_` 条目」换成现在认的 key。
@@ -22,7 +24,7 @@ object SessionKeys {
      * 迁移后的值会跟着写回去，迁移就自然完成了。
      */
     fun effective(cfg: KuchiguseConfig): KuchiguseConfig {
-        if (!cfg.hasAnyList()) return cfg
+        if (!cfg.hasAnyList() && cfg.chatStyles.isEmpty()) return cfg
         val generation = UinLookup.generation.get()
         val hit = last
         if (hit != null && cfg === hit.input && generation == hit.generation) return hit.output
@@ -38,9 +40,10 @@ object SessionKeys {
         val sb = mapEntries(cfg.singleBlacklist)
         val gw = mapEntries(cfg.groupWhitelist)
         val gb = mapEntries(cfg.groupBlacklist)
+        val styles = mapStyles(cfg.chatStyles)
         // 一条都没换掉就还是原对象，免得给调用方一个「看着变了其实没变」的副本。
         if (sw === cfg.singleWhitelist && sb === cfg.singleBlacklist &&
-            gw === cfg.groupWhitelist && gb === cfg.groupBlacklist
+            gw === cfg.groupWhitelist && gb === cfg.groupBlacklist && styles === cfg.chatStyles
         ) {
             return cfg
         }
@@ -49,7 +52,25 @@ object SessionKeys {
             singleBlacklist = sb,
             groupWhitelist = gw,
             groupBlacklist = gb,
+            chatStyles = styles,
         )
+    }
+
+    internal fun mapStyles(
+        styles: Map<ChatTarget, ChatStyle>,
+        resolve: (String) -> String? = UinLookup::uinFromUid,
+    ): Map<ChatTarget, ChatStyle> {
+        if (styles.keys.none { it.key.startsWith(UID_PREFIX) }) return styles
+        val updated = styles.toMutableMap()
+        for ((old, style) in styles) {
+            if (!old.key.startsWith(UID_PREFIX)) continue
+            val number = resolve(old.key) ?: continue
+            val target = ChatTarget(number, old.isGroup)
+            updated.remove(old)
+            // 已有明确配置的号码优先，避免旧 UID 把更新的风格覆盖掉。
+            if (target !in updated) updated[target] = style
+        }
+        return if (updated == styles) styles else updated
     }
 
     /**

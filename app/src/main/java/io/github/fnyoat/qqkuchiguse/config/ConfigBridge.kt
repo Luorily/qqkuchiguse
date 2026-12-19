@@ -6,12 +6,13 @@
 package io.github.fnyoat.qqkuchiguse.config
 
 import android.content.Context
+import android.os.FileObserver
 import android.system.Os
 import android.util.Log
 import java.io.File
 
 /**
- * 跨进程配置通道：一个 JSON 文件，没有服务、没有 Provider、没有后台同步。
+ * 跨进程配置通道：一个 JSON 文件。子进程监听原子替换，发送时只读缓存。
  *
  * 文件位于 QQ 的 external files dir。启动时读入进程缓存，设置页保存或手动重载时更新缓存。
  */
@@ -29,6 +30,22 @@ object ConfigBridge {
     /** 进程内缓存；null 表示还没在本次进程启动时读过盘。 */
     @Volatile
     private var cached: KuchiguseConfig? = null
+
+    private var observer: FileObserver? = null
+
+    /** 主进程在保存后直接更新缓存。QQ 子进程也可能收到 sendMsg，不能一直沿用启动时的风格。 */
+    @Suppress("DEPRECATION")
+    @Synchronized internal fun watchHostChanges(ctx: Context) {
+        if (observer != null) return
+        val dir = hostFile(ctx)?.parentFile ?: return
+        if (!dir.isDirectory && !dir.mkdirs() && !dir.isDirectory) return
+        val app = ctx.applicationContext
+        observer = object : FileObserver(dir.absolutePath, FileObserver.MOVED_TO or FileObserver.CLOSE_WRITE or FileObserver.DELETE) {
+            override fun onEvent(event: Int, path: String?) {
+                if (path == FILE_NAME) runCatching { reloadResult(app) }
+            }
+        }.also { it.startWatching() }
+    }
 
     /**
      * 当前进程是不是 QQ 宿主进程。

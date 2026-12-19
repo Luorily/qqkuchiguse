@@ -632,8 +632,7 @@ object SettingsUi {
         if (isNight(ctx)) 0xFF28282C.toInt() else 0xFFECEEF2.toInt()
 
     /** 仿 QQ 原生 `QUISwitch` 胶囊开关（自动跟随简洁模式多彩主题色，紧凑 `48×24dp` 比例）。 */
-    fun pillSwitch(ctx: Context, checked: Boolean = false): Switch {
-        val onColor = accentColor(ctx)
+    fun pillSwitch(ctx: Context, checked: Boolean = false, onColor: Int = accentColor(ctx)): Switch {
         val offTrack = if (isNight(ctx)) 0xFF39393D.toInt() else 0xFFE3E5EB.toInt()
         val circlePx = dp(ctx, 20)
         val insetPx = dp(ctx, 2)
@@ -668,7 +667,6 @@ object SettingsUi {
             switchMinWidth = trackW
             minWidth = 0
             minimumWidth = 0
-            isChecked = checked
             thumbDrawable = StateListDrawable().apply {
                 addState(intArrayOf(android.R.attr.state_checked), thumb())
                 addState(intArrayOf(), thumb())
@@ -677,6 +675,9 @@ object SettingsUi {
                 addState(intArrayOf(android.R.attr.state_checked), track(true))
                 addState(intArrayOf(), track(false))
             }
+            // 先安装状态图层，再同步开关，确保第一次显示就匹配当前值。
+            isChecked = checked
+            refreshDrawableState()
         }
     }
 
@@ -794,6 +795,7 @@ object SettingsUi {
         ctx: Context,
         items: List<Pair<String, String?>>,
         initialIndex: Int,
+        allowReselect: Boolean = false,
         onSelect: (Int) -> Unit,
     ): Pair<LinearLayout, (Int) -> Unit> {
         val card = quiGroupCard(ctx)
@@ -817,7 +819,7 @@ object SettingsUi {
                 setPadding(dp(ctx, 16), dp(ctx, 13), dp(ctx, 16), dp(ctx, 13))
                 background = pressableBg(Color.TRANSPARENT, rowPressedColor(ctx), 0f)
                 setOnClickListener {
-                    if (selected != i) {
+                    if (selected != i || allowReselect) {
                         applySelection(i)
                         onSelect(i)
                     }

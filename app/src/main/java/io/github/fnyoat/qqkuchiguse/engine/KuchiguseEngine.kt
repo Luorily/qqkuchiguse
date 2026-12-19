@@ -10,6 +10,7 @@ import io.github.fnyoat.qqkuchiguse.config.AffixKind
 import io.github.fnyoat.qqkuchiguse.config.CaptionKind
 import io.github.fnyoat.qqkuchiguse.config.KaomojiCatalog
 import io.github.fnyoat.qqkuchiguse.config.KuchiguseConfig
+import io.github.fnyoat.qqkuchiguse.config.Mood
 import io.github.fnyoat.qqkuchiguse.config.PanguMode
 import io.github.fnyoat.qqkuchiguse.config.Scope
 import io.github.fnyoat.qqkuchiguse.config.TailParticleMode
@@ -565,7 +566,7 @@ object KuchiguseEngine {
         if (head.endsWith(period) || trailingDecorStart(head) < head.length ||
             isIgnorable(head, cfg) || endsProtected(head, cfg)) return result
         val end = result.trimEnd()
-        if (end.endsWith(period)) return result
+        if (end.endsWith(period) || (cfg.emotionalEnabled && end.lastOrNull()?.let(::isTrailingPunct) == true)) return result
         return end + period + result.substring(end.length)
     }
 
@@ -654,6 +655,14 @@ object KuchiguseEngine {
         // 自定义句末符号可以包含文字（如「啾！」）。二次处理也要看见它前面的口癖。
         val periodBody = if (cfg.botChinesePeriod) stripTrailingDecor(cfg.botPeriod).first else ""
         val stem = if (periodBody.isEmpty()) body else body.removeSuffix(periodBody).trimEnd()
+        if (cfg.emotionalEnabled && cfg.affixes.any { it.kind == AffixKind.SUFFIX && it.text == "喵" }) {
+            for (mood in Mood.entries) {
+                val variant = cfg.moodSuffix(mood)
+                val plain = sentenceCore(variant)
+                if (sentence.endsWith(variant) || (plain.isNotEmpty() &&
+                        (body.endsWith(plain) || stem.endsWith(plain)))) return true
+            }
+        }
         for (a in cfg.affixes) {
             val t = a.text
             if (t.isEmpty()) continue
@@ -754,18 +763,43 @@ object KuchiguseEngine {
         }
 
         if (blocksSuffix(targetBody, cfg)) return s
-        plan.affix = affix
+        val finalAffix = emotionalSuffix(affix, sentence, decor, cfg)
+        plan.affix = finalAffix
         // 波浪号紧跟口癖，也就是在句尾标点和 emoji 前面。用户自己敲的标点、表情留在原位。
         val glued = glueAffix(
             targetBody,
-            affix.text,
+            finalAffix.text,
             atEnd = true,
             spaceCjkLatin = cfg.panguMode != PanguMode.OFF,
             spaceLatinLatin = cfg.affixSpaceLatinLatin,
         )
-        val extraTilde = tailTilde && !glued.endsWith("~") && !glued.endsWith("～") &&
-            !decor.startsWith("~") && !decor.startsWith("～")
+        val extraTilde = tailTilde && !isTrailingPunct(glued.last()) &&
+            !decor.trimStart().startsWith("~") && !decor.trimStart().startsWith("～")
         return glued + (if (extraTilde) TAIL_TILDE else "") + decor
+    }
+
+    /** 仅替换已经抽中的「喵」。手写的标点和词表里其他口癖优先，图片不参与。 */
+    private fun emotionalSuffix(
+        affix: AffixItem, sentence: String, decor: String, cfg: KuchiguseConfig,
+    ): AffixItem {
+        if (!cfg.emotionalEnabled || affix.text != "喵") return affix
+        val mood = Kaomoji.moodOf(sentence)
+        if (mood == Mood.NEUTRAL) return affix
+        val variant = cfg.moodSuffix(mood)
+        if (variant.isBlank() || hitsBlockKeyword(variant, cfg)) return affix
+        val plain = variant.trimEnd(::isTrailingPunct)
+        if (plain.isBlank()) return affix
+        val extra = variant.substring(plain.length)
+        val existing = decor.trimStart()
+        // 用户输入的问号、波浪号和省略号原样保留，不叠成「喵？？」「喵～~」。
+        val usePlain = existing.isNotEmpty() && (
+            extra.any { it == '?' || it == '？' || it == '…' } ||
+                (extra.any { it == '~' || it == '～' } && existing.any { it == '~' || it == '～' }) ||
+                (extra.any { it == '!' || it == '！' } && existing.first() in "!！") ||
+                (extra.any { it == '.' || it == '。' } && existing.first() in ".。") ||
+                (extra.isNotEmpty() && existing.startsWith(extra))
+            )
+        return affix.copy(text = if (usePlain) plain else variant)
     }
 
     /**
@@ -1096,6 +1130,8 @@ object KuchiguseEngine {
         onlyKind: AffixKind? = null,
     ): AffixItem? {
         val picked = pickWeighted(items, repeatPenaltyPercent, onlyKind) ?: return null
+        // 固定后缀不参与轮换，也不能覆盖其他会话全局词表的上次抽签结果。
+        if (items.size == 1) return picked
         val key = picked.streakKey
         for (i in items.indices) {
             val a = items[i]
@@ -1113,8 +1149,7 @@ object KuchiguseEngine {
 
     /** 丢弃已从配置里删掉的 affix 的计数。只在拿到完整列表时调用。 */
     private fun pruneAffixMisses(items: List<AffixItem>) {
-        if (affixMisses.isEmpty()) return
-        if (items.size == 1 && affixMisses.size == 1 && affixMisses.containsKey(items[0].streakKey)) return
+        if (items.size == 1 || affixMisses.isEmpty()) return
         affixMisses.keys.retainAll(items.mapTo(mutableSetOf()) { it.streakKey })
     }
 

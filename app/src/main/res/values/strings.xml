@@ -21,6 +21,10 @@
     <string name="tester_cancel">还原原文</string>
     <string name="kaomoji_rate">"出现概率  %1$d%%"</string>
     <string name="kaomoji_count">%1$d 个</string>
+    <string name="cooldown_seconds">%1$d 秒</string>
+    <string name="cooldown_percent">%1$d%%</string>
+    <string name="cooldown_value">%1$d</string>
+    <string name="mood_example">%1$s%2$s</string>
 
     <string name="general_section">核心开关</string>
     <string name="enable_module">模块总开关</string>

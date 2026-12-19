@@ -39,6 +39,8 @@ import io.github.fnyoat.qqkuchiguse.config.AffixKind
 import io.github.fnyoat.qqkuchiguse.config.CaptionKind
 import io.github.fnyoat.qqkuchiguse.config.CaptionKindConfig
 import io.github.fnyoat.qqkuchiguse.config.CaptionMode
+import io.github.fnyoat.qqkuchiguse.config.ChatTarget
+import io.github.fnyoat.qqkuchiguse.config.styleFor
 import io.github.fnyoat.qqkuchiguse.config.ConfigBridge
 import io.github.fnyoat.qqkuchiguse.config.ImageDescMode
 import io.github.fnyoat.qqkuchiguse.config.KuchiguseConfig
@@ -50,6 +52,10 @@ import io.github.fnyoat.qqkuchiguse.config.TailParticleMode
 import io.github.fnyoat.qqkuchiguse.engine.KuchiguseEngine
 import io.github.fnyoat.qqkuchiguse.hook.KuchiguseCore
 import io.github.fnyoat.qqkuchiguse.hook.QqHostStartup
+import io.github.fnyoat.qqkuchiguse.hook.SessionKeys
+import io.github.fnyoat.qqkuchiguse.ui.ChatStyleSettings
+import io.github.fnyoat.qqkuchiguse.ui.ExpressionSettings
+import io.github.fnyoat.qqkuchiguse.ui.displayName
 import io.github.fnyoat.qqkuchiguse.ui.FlowLayout
 import io.github.fnyoat.qqkuchiguse.ui.KaomojiSettings
 import io.github.fnyoat.qqkuchiguse.ui.QqKuchiguseIconDrawable
@@ -72,6 +78,8 @@ class SettingsActivity : Activity() {
         AFFIXES("前后缀口癖词表"),
         TAIL_PARTICLE("句末语气词处理"),
         KAOMOJI("句尾颜文字"),
+        EXPRESSIONS("冷却与情绪口癖"),
+        STYLES("会话风格"),
         FORMAT("抽签范围与排版"),
         REPLACEMENTS("正文词语替换"),
         PROBABILITY("出现频率"),
@@ -88,6 +96,9 @@ class SettingsActivity : Activity() {
 
         val QUICK_SAMPLES = listOf(
             "好开心！",
+            "好委屈",
+            "想你啦",
+            "在干嘛",
             "忙完了，晚安！",
             "刚吃完饭，正在下楼。马上就到！！",
             "@猫猫 /签到",
@@ -139,6 +150,10 @@ class SettingsActivity : Activity() {
     private lateinit var tailProtectedRightTv: TextView
 
     private lateinit var kaomojiSettings: KaomojiSettings
+    private lateinit var expressionSettings: ExpressionSettings
+    private lateinit var styleSettings: ChatStyleSettings
+    private var testerChat: ChatTarget? = null
+    private lateinit var testerChatLabel: TextView
     private lateinit var selectScopeCheck: (Int) -> Unit
     private lateinit var allowPrefixSuffixSwitch: Switch
     private lateinit var affixRepeatPenaltyEdit: EditText
@@ -213,9 +228,14 @@ class SettingsActivity : Activity() {
         super.onCreate(savedInstanceState)
         title = getString(R.string.settings_title)
         val load = ConfigBridge.load(ConfigBridge.appFile(this))
-        current = (load as? ConfigBridge.Load.Ok)?.cfg ?: KuchiguseConfig.DEFAULT
+        current = SessionKeys.effective((load as? ConfigBridge.Load.Ok)?.cfg ?: KuchiguseConfig.DEFAULT)
         saved = current
         setContentView(buildRootView(load is ConfigBridge.Load.Unreadable))
+        val chat = ChatTarget.of(intent?.getStringExtra(ActProxy.STYLE_KEY), intent?.getBooleanExtra(ActProxy.STYLE_GROUP, false) == true)
+        if (chat != null && savedInstanceState == null) {
+            navigateTo(SubPage.STYLES)
+            styleSettings.edit(chat)
+        }
     }
 
     override fun onResume() {
@@ -327,6 +347,17 @@ class SettingsActivity : Activity() {
                 current = it
                 persistConfig()
             }.also { kaomojiSettings = it }.view
+            SubPage.EXPRESSIONS -> ExpressionSettings(this, { current }) {
+                current = it
+                persistConfig()
+            }.also { expressionSettings = it }.view
+            SubPage.STYLES -> ChatStyleSettings(this, { current }, {
+                current = it
+                persistConfig()
+            }) { chat ->
+                testerChat = chat
+                navigateTo(SubPage.TESTER)
+            }.also { styleSettings = it }.view
             SubPage.FORMAT -> buildFormatSubPage()
             SubPage.REPLACEMENTS -> buildReplacementsSubPage()
             SubPage.PROBABILITY -> buildProbabilitySubPage()
@@ -356,6 +387,8 @@ class SettingsActivity : Activity() {
         if (target == SubPage.STATISTICS && target in screenViews) statisticsSettings.refresh()
         if (target == SubPage.TESTER && testerActive) cancelTester()
         pageView(target).visibility = View.VISIBLE
+        if (target == SubPage.STYLES) styleSettings.bind()
+        if (target == SubPage.TESTER) refreshTesterChat()
         topBar.titleView.text = target.title
 
         if (target == SubPage.HOME) {
@@ -390,6 +423,7 @@ class SettingsActivity : Activity() {
         baseGroup.addView(SettingsUi.quiIndentedDivider(this, leftIndentDp = 48))
 
         val (testRow, _) = SettingsUi.quiNavRow(this, SubPage.TESTER.title, rightValue = "效果预览") {
+            testerChat = null
             navigateTo(SubPage.TESTER)
         }
         baseGroup.addView(testRow, fullLp)
@@ -410,9 +444,10 @@ class SettingsActivity : Activity() {
             page.addView(group, fullLp)
         }
 
-        addPageGroup("改写规则", SubPage.AFFIXES, SubPage.TAIL_PARTICLE, SubPage.KAOMOJI, SubPage.FORMAT, SubPage.REPLACEMENTS)
+        addPageGroup("改写规则", SubPage.AFFIXES, SubPage.TAIL_PARTICLE, SubPage.EXPRESSIONS,
+            SubPage.KAOMOJI, SubPage.FORMAT, SubPage.REPLACEMENTS)
         addPageGroup("概率与外显", SubPage.PROBABILITY, SubPage.IMAGE_CAPTION)
-        addPageGroup("过滤与会话", SubPage.SESSION_SCOPE, SubPage.FILTERS)
+        addPageGroup("过滤与会话", SubPage.STYLES, SubPage.SESSION_SCOPE, SubPage.FILTERS)
         addPageGroup("聊天工具", SubPage.FLOAT_STYLE, SubPage.STATISTICS)
 
         // 分组 5：调试与系统
@@ -467,6 +502,11 @@ class SettingsActivity : Activity() {
                     current.kaomojiList.isEmpty() -> "表情库为空"
                     else -> "${current.kaomojiProbability}% · ${current.kaomojiList.size} 个"
                 }
+                SubPage.EXPRESSIONS -> listOfNotNull(
+                    if (current.cooldownSeconds > 0) getString(R.string.cooldown_seconds, current.cooldownSeconds) else null,
+                    if (current.emotionalEnabled) "按语气" else null,
+                ).joinToString(" · ").ifEmpty { "已关闭" }
+                SubPage.STYLES -> if (current.chatStyles.isEmpty()) "跟随全局" else "${current.chatStyles.size} 个会话"
                 SubPage.FORMAT -> when (current.scope) {
                     Scope.PER_SENTENCE -> "逐句抽签"
                     Scope.WHOLE_MESSAGE -> "整条统一"
@@ -1158,6 +1198,10 @@ class SettingsActivity : Activity() {
         val page = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         val fullLp = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT)
 
+        val (choose, label) = SettingsUi.quiNavRow(this, "预览风格", valueBelowTitle = true) { chooseTesterChat() }
+        testerChatLabel = label
+        page.addView(SettingsUi.quiGroupCard(this).apply { addView(choose) }, fullLp)
+        page.addView(SettingsUi.groupFooterNote(this, "预览遵守所选会话的风格和名单。不会触发冷却或消耗「下一条发原文」。"), fullLp)
         page.addView(SettingsUi.sectionHeader(this, getString(R.string.tester_section)), fullLp)
         val testerCard = SettingsUi.groupCard(this)
 
@@ -1721,6 +1765,25 @@ class SettingsActivity : Activity() {
     // Real-time Tester
     // =========================================================================
 
+    private fun refreshTesterChat() {
+        val chat = testerChat
+        testerChatLabel.text = if (chat == null) "全局设置" else {
+            val state = if (current.enabledForSession(chat.key, chat.isGroup)) current.styleFor(chat).label else "已停用"
+            chat.displayName(current) + " · " + state
+        }
+    }
+
+    private fun chooseTesterChat() {
+        val chats = current.chatStyles.keys.toList()
+        val choices = listOf("全局设置") + chats.map { it.displayName(current) + " · " + current.styleFor(it).label }
+        AlertDialog.Builder(this).setTitle("预览风格")
+            .setItems(choices.toTypedArray()) { _, index ->
+                if (testerActive) cancelTester()
+                testerChat = chats.getOrNull(index - 1)
+                refreshTesterChat()
+            }.setNegativeButton(R.string.cancel, null).show()
+    }
+
     private fun runTester() {
         val raw = testerInput.text.toString()
         if (raw.isBlank()) return
@@ -1730,7 +1793,10 @@ class SettingsActivity : Activity() {
         }
 
         val engine = KuchiguseEngine
-        val previews = engine.previewChunks(raw, current)
+        val chat = testerChat
+        val previewConfig = if (chat != null && !current.enabledForSession(chat.key, chat.isGroup))
+            current.copy(enabled = false) else current.styleFor(chat).applyTo(current)
+        val previews = engine.previewChunks(raw, previewConfig)
         testerOriginal = raw
         testerActive = true
 
@@ -1759,9 +1825,15 @@ class SettingsActivity : Activity() {
                     } else {
                         val withoutFace = if (face == null) body else body.removeSuffix(" $face")
                         val (core, _) = engine.stripTrailingDecor(withoutFace)
-                        if (core.endsWith(affixText)) {
+                        if (withoutFace.endsWith(affixText)) {
+                            affixStart = start + withoutFace.length - affixText.length
+                            affixEnd = start + withoutFace.length
+                        } else if (core.endsWith(affixText)) {
                             affixStart = start + core.length - affixText.length
                             affixEnd = start + core.length
+                        } else if (withoutFace.startsWith(affixText, core.length - engine.stripTrailingDecor(affixText).first.length)) {
+                            affixStart = start + core.length - engine.stripTrailingDecor(affixText).first.length
+                            affixEnd = affixStart + affixText.length
                         } else {
                             affixStart = start
                             affixEnd = start
@@ -1840,6 +1912,8 @@ class SettingsActivity : Activity() {
                     refreshTailParticleUi()
                 }
                 SubPage.KAOMOJI -> kaomojiSettings.bind()
+                SubPage.EXPRESSIONS -> expressionSettings.bind()
+                SubPage.STYLES -> styleSettings.bind()
                 SubPage.FORMAT -> {
                     selectScopeCheck(current.scope.ordinal)
                     botPeriodEdit.setText(current.botPeriod)
@@ -1887,7 +1961,7 @@ class SettingsActivity : Activity() {
                     floatAlphaEdit.setText(current.floatAlpha.toString())
                     hideSessionNumberSwitch.isChecked = current.hideSessionNumber
                 }
-                SubPage.TESTER -> Unit
+                SubPage.TESTER -> refreshTesterChat()
                 SubPage.STATISTICS -> statisticsSettings.bind()
             }
         } finally {
@@ -2071,6 +2145,8 @@ class SettingsActivity : Activity() {
                     Toast.makeText(this, R.string.save_failed_toast, Toast.LENGTH_LONG).show()
                     return@setPositiveButton
                 }
+                KuchiguseCore.pacing.clear()
+                testerChat = null
                 displaySavedConfig(KuchiguseConfig.DEFAULT)
                 Toast.makeText(this, "已恢复为默认设置", Toast.LENGTH_SHORT).show()
             }

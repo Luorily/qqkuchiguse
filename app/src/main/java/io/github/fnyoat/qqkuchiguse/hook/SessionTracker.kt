@@ -390,23 +390,23 @@ private class Memo(
      */
     fun isGroupChat(obj: Any?): Boolean {
         if (obj == null) return false
-        if (lastGroupRef?.get() === obj) return lastGroupValue
+        val cached = lastGroup
+        if (cached?.owner?.get() === obj) return cached.value
         val type = chatTypeOf(obj)
         // 只在真的读出类型时才记。和 [peerUidOfStable] 同一个道理：AIOContact 是先构造
         // 后填，类型还没填上时读出来是 null —— 那时候把 false 缓存住，就等于把「还没读
         // 到」永久冻成「不是群聊」，这个会话后面一律按单聊判。宁可多算一次。
         if (type == null) return false
         val v = type == CHAT_TYPE_GROUP || type == CHAT_TYPE_GUILD
-        lastGroupRef = WeakReference(obj)
-        lastGroupValue = v
+        lastGroup = ContactValue(obj, v)
         return v
     }
 
-    @Volatile
-    private var lastGroupRef: WeakReference<Any>? = null
-
-    @Volatile
-    private var lastGroupValue = false
+    /** 对象和取值一起发布，避免同时给两个聊天发消息时读到另一方的类型或号码。 */
+    private class ContactValue<T>(obj: Any, val value: T) {
+        val owner = WeakReference(obj)
+    }
+    @Volatile private var lastGroup: ContactValue<Boolean>? = null
 
     private fun invalidateMemoLocked() {
         memo = null
@@ -758,19 +758,15 @@ private class Memo(
      */
     fun peerUidOfStable(obj: Any?): String? {
         if (obj == null) return null
-        if (lastStableRef?.get() === obj) return lastStableKey
-        val key = peerUidOf(obj)
-        lastStableRef = WeakReference(obj)
-        lastStableKey = key
+        val cached = lastStable
+        if (cached?.owner?.get() === obj) return cached.value
+        val key = peerUidOf(obj) ?: return null
+        if (!key.startsWith(UID_PREFIX)) lastStable = ContactValue(obj, key)
         return key
     }
 
     /** 弱引用：只是去重用的，不该因为它把一个 Contact 钉在内存里。 */
-    @Volatile
-    private var lastStableRef: WeakReference<Any>? = null
-
-    @Volatile
-    private var lastStableKey: String? = null
+    @Volatile private var lastStable: ContactValue<String>? = null
 
     /**
      * 读一批取值口。

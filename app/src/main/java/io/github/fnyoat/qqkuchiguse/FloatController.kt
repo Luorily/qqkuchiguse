@@ -25,9 +25,11 @@ import android.view.WindowManager
 import android.widget.Button
 import android.widget.ImageView
 import android.widget.LinearLayout
-import android.widget.Switch
+import android.widget.ScrollView
 import android.widget.TextView
 import io.github.fnyoat.qqkuchiguse.config.ConfigBridge
+import io.github.fnyoat.qqkuchiguse.config.ChatTarget
+import io.github.fnyoat.qqkuchiguse.config.styleFor
 import io.github.fnyoat.qqkuchiguse.config.KuchiguseConfig
 import io.github.fnyoat.qqkuchiguse.config.ListMode
 import io.github.fnyoat.qqkuchiguse.hook.KuchiguseCore
@@ -63,6 +65,7 @@ object FloatController {
     private fun currentIsGroup(): Boolean =
         SessionTracker.isGroupChat(SessionTracker.currentContact)
     private var mDialog: Dialog? = null
+    private var mPanelIsGroup = false
     private var mSessionKeyCallback: ((String) -> Unit)? = null
 
     // 触摸状态（OnTouchListener 风格）
@@ -86,7 +89,7 @@ object FloatController {
             if (!dialog.isShowing) return
             val activity = currentPanelActivity() ?: run { closeDialog(); return }
             val freshKey = KuchiguseCore.getCurrentPeerUid()
-            if (freshKey != null && freshKey != mCurrentSessionKey) {
+            if (freshKey != null && (freshKey != mCurrentSessionKey || currentIsGroup() != mPanelIsGroup)) {
                 mCurrentSessionKey = freshKey
                 refreshBallColor()
                 showPanel(activity)
@@ -212,6 +215,14 @@ object FloatController {
             val cfg = readConfig(activity)
             icon.setImageDrawable(roundIconDrawable(cfg, cfg.enabledForSession(mCurrentSessionKey, currentIsGroup())))
         } catch (t: Throwable) { Log.e(TAG, "refreshBallColor failed", t) }
+    }
+
+    internal fun onOriginalSent(chat: ChatTarget) {
+        mMainHandler.post {
+            if (mCurrentSessionKey != chat.key || currentIsGroup() != chat.isGroup) return@post
+            refreshBallColor()
+            if (mDialog?.isShowing == true) currentPanelActivity()?.let(::showPanel)
+        }
     }
 
     /** 任意宿主 Activity resume：若气泡在该 Activity 则刷新外观；否则重新附着。 */
@@ -415,7 +426,7 @@ object FloatController {
         closeDialog()
         mPanelActivityRef = WeakReference(activity)
         val sessionKey = KuchiguseCore.getCurrentPeerUid()
-        Log.i(TAG, "showPanel: sessionKey=$sessionKey depth=${SessionTracker.depth} closed=${SessionTracker.sessionClosed}")
+        mCurrentSessionKey = sessionKey
         val cfg = readConfig(activity)
 
         val dialog = Dialog(activity).apply {
@@ -431,8 +442,9 @@ object FloatController {
                 showPanel(host)
             }
         }
-        dialog.setContentView(panelView)
+        dialog.setContentView(ScrollView(activity).apply { addView(panelView) })
         dialog.setOnDismissListener {
+            if (mDialog !== dialog) return@setOnDismissListener
             mDialog = null
             mSessionKeyCallback = null
             mPanelActivityRef = null
@@ -442,6 +454,9 @@ object FloatController {
         mMainHandler.postDelayed(mPanelRefresh, PANEL_REFRESH_MS)
         try {
             dialog.show()
+            val metrics = activity.resources.displayMetrics
+            val width = minOf((360 * metrics.density).toInt(), (metrics.widthPixels * 0.92f).toInt())
+            dialog.window?.setLayout(width, WindowManager.LayoutParams.WRAP_CONTENT)
         } catch (t: Throwable) {
             Log.e(TAG, "showPanel failed", t)
             closeDialog()
@@ -459,9 +474,9 @@ object FloatController {
         val borderColor = if (isNight) 0xFF33363B.toInt() else 0xFFE8EAEF.toInt()
         val titleColor = if (isNight) 0xFFF2F3F5.toInt() else 0xFF1A1A1A.toInt()
         val textColor = if (isNight) 0xFFE6E7E9.toInt() else 0xFF212121.toInt()
-        val hintColor = if (isNight) 0xFF9AA0A8.toInt() else 0xFF9AA0A8.toInt()
+        val hintColor = if (isNight) 0xFFADB4BF.toInt() else 0xFF727B88.toInt()
         val rowBg = if (isNight) 0xFF2A2D31.toInt() else 0xFFFFFFFF.toInt()
-        val onColor = if (cfg.themeColor == 0) 0xFF34C759.toInt() else SettingsUi.customAccent(cfg.themeColor, isNight)
+        val onColor = if (cfg.themeColor == 0) 0xFF0089EE.toInt() else SettingsUi.customAccent(cfg.themeColor, isNight)
         val offColor = 0xFFFF3B30.toInt()
 
         val root = LinearLayout(context).apply {
@@ -490,61 +505,100 @@ object FloatController {
 
         fun sectionLabel(label: String) = TextView(context).apply { setText(label); setTextColor(hintColor); textSize = 12f; setPadding(dp(14), dp(8), dp(14), dp(2)); layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT) }
 
-    /**
-     * 会话开关的标题跟着「当前会话属于哪一类 + 那一类生效哪份名单」走，比如在群聊里、
-     * 群聊白名单生效时就叫「加入群聊白名单」。开关自己在讲它动的是哪一份名单。
-     */
-    fun sessionSwitchLabel(c: KuchiguseConfig, isGroup: Boolean): String {
-        val which = if (isGroup) "群聊" else "单聊"
-        val kind = if (c.listModeFor(isGroup) == ListMode.WHITELIST) "白名单" else "黑名单"
-        return "加入$which$kind"
-    }
-
-    /**
-     * 会话开关的说明行：这个开关只管「在不在生效的那份名单里」，顺带说清两个位置分别
-     * 会让本会话怎样，所以用户拨之前就知道结果，不用自己去推。
-     */
-    fun sessionHint(c: KuchiguseConfig, key: String?, isGroup: Boolean): String {
-        if (key == null) return "尚未进入会话"
-        val which = if (isGroup) "群聊" else "单聊"
-        return if (c.listModeFor(isGroup) == ListMode.WHITELIST) {
-            if (c.sessionListed(key, isGroup)) "在${which}白名单里：生效"
-            else "不在${which}白名单里：不生效"
-        } else {
-            if (c.sessionListed(key, isGroup)) "在${which}黑名单里：不生效"
-            else "不在${which}黑名单里：生效"
+        fun sessionSwitchLabel(c: KuchiguseConfig, isGroup: Boolean): String {
+            val which = if (isGroup) "群聊" else "单聊"
+            val kind = if (c.listModeFor(isGroup) == ListMode.WHITELIST) "白名单" else "黑名单"
+            return "加入$which$kind"
         }
-    }
 
-        fun toggleRow(label: String, hint: String?, initial: Boolean, onChange: (Boolean) -> Boolean): View {
-            val row = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; setPadding(dp(14), dp(10), dp(12), dp(10)); setBackgroundDrawable(GradientDrawable().apply { shape = GradientDrawable.RECTANGLE; cornerRadius = dp(12).toFloat(); setColor(rowBg) }); layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(8) } }
-            val col = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL; layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f) }
-            val tv = TextView(context).apply { text = label; setTextColor(textColor); textSize = 15f }
-            val sw = Switch(context).apply { isChecked = initial; layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(30)) }
-            val thumbSize = dp(24); val trackW = dp(48); val trackH = dp(28)
-            fun thumbDrawable(c: Int) = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(c); setSize(thumbSize, thumbSize) }
-            fun trackDrawable(c: Int) = GradientDrawable().apply { shape = GradientDrawable.RECTANGLE; cornerRadius = dp(14).toFloat(); setColor((c and 0x00FFFFFF) or (0x66000000.toInt())); setSize(trackW, trackH) }
-            sw.setThumbDrawable(android.graphics.drawable.StateListDrawable().apply { addState(intArrayOf(android.R.attr.state_checked), thumbDrawable(onColor)); addState(intArrayOf(), thumbDrawable(offColor)) })
-            sw.setTrackDrawable(android.graphics.drawable.StateListDrawable().apply { addState(intArrayOf(android.R.attr.state_checked), trackDrawable(onColor)); addState(intArrayOf(), trackDrawable(offColor)) })
+        fun sessionHint(c: KuchiguseConfig, key: String, isGroup: Boolean): String {
+            if (!c.enabled) return "模块总开关已关闭"
+            if (c.styleFor(ChatTarget(key, isGroup)).originalOnly) return "此会话已设置为只发原文"
+            return if (c.enabledForSession(key, isGroup)) "当前允许改写" else "当前名单不允许改写"
+        }
+
+        fun toggleRow(label: String, hint: String, initial: Boolean, onChange: (Boolean) -> Boolean): View {
+            val row = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(14), dp(10), dp(12), dp(10))
+                background = SettingsUi.pressableBg(rowBg, borderColor, dp(12).toFloat())
+                layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(8) }
+            }
+            val col = LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(0, 0, dp(8), 0)
+            }
+            val sw = SettingsUi.pillSwitch(context, initial, onColor)
+            sw.contentDescription = label
             var reverting = false
-            sw.setOnCheckedChangeListener { _, checked -> if (reverting) return@setOnCheckedChangeListener; if (!onChange(checked)) { reverting = true; sw.isChecked = initial; reverting = false } }
-            col.addView(tv)
-            if (hint != null) col.addView(TextView(context).apply { text = hint; setTextColor(hintColor); textSize = 12f })
-            row.addView(col); row.addView(sw); return row
+            sw.setOnCheckedChangeListener { _, checked ->
+                if (!reverting && !onChange(checked)) {
+                    reverting = true
+                    sw.isChecked = !checked
+                    reverting = false
+                }
+            }
+            col.addView(TextView(context).apply { text = label; setTextColor(textColor); textSize = 15f })
+            col.addView(TextView(context).apply { text = hint; setTextColor(hintColor); textSize = 12f })
+            row.addView(col, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+            row.addView(sw)
+            row.setOnClickListener { sw.isChecked = !sw.isChecked }
+            return row
         }
 
+        // 名单和总开关都会影响当前会话的状态。切换后一起刷新，避免面板还显示上次的说明。
+        fun refreshPanel() {
+            refreshBallColor()
+            mDialog?.takeIf { it.isShowing }?.let { dialog ->
+                mMainHandler.post { if (mDialog === dialog) currentPanelActivity()?.let(::showPanel) }
+            }
+        }
         root.addView(sectionLabel("全局"))
-        root.addView(toggleRow("模块总开关", "关闭后所有会话都停用，配置不会被改动", cfg.enabled) { checked ->
+        root.addView(toggleRow("模块总开关", "关闭后暂停所有聊天的改写", cfg.enabled) { checked ->
             val ok = setFieldLocal(context, "enabled", checked)
-            if (ok) refreshBallColor() else toast("写入失败"); ok
+            if (ok) refreshPanel() else toast("写入失败")
+            ok
         })
-        root.addView(toggleRow("句尾颜文字", "全局开关，只影响随机追加的颜文字", cfg.kaomojiEnabled) { checked ->
+        root.addView(toggleRow("句尾颜文字", "关闭后保留已设置的概率", cfg.kaomojiEnabled) { checked ->
             val ok = setFieldLocal(context, "kaomoji", checked)
             if (!ok) toast("写入失败")
             ok
         })
         root.addView(sectionLabel("当前会话"))
         val isGroup = currentIsGroup()
+        mPanelIsGroup = isGroup
+        val target = ChatTarget.of(sessionKey, isGroup)
+        if (target != null) {
+            val pending = KuchiguseCore.pacing.pending(target)
+            fun action(label: String, color: Int, click: () -> Unit) {
+                root.addView(TextView(context).apply {
+                    text = label
+                    setTextColor(color)
+                    textSize = 15f
+                    gravity = Gravity.CENTER
+                    minHeight = dp(48)
+                    setPadding(dp(8), dp(10), dp(8), dp(10))
+                    background = SettingsUi.pressableBg(rowBg, borderColor, dp(12).toFloat())
+                    setOnClickListener { click() }
+                }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(8) })
+            }
+            action(if (pending) "取消下一条原文" else "下一条发原文", if (pending) offColor else titleColor) {
+                val ok = runCatching { KuchiguseCore.pacing.setPending(target, !pending) }.getOrDefault(false)
+                if (ok) {
+                    refreshBallColor()
+                    closeDialog()
+                    toast(if (pending) "已取消，恢复正常" else "仅本会话下一条发原文，发完自动恢复")
+                } else toast("暂时无法设置，请重试")
+            }
+            action("本会话风格 · " + cfg.styleFor(target).label + "  ›", textColor) {
+                closeDialog()
+                runCatching { ActProxy.launchSettings(context, target) }
+                    .onFailure { toast("无法打开会话风格") }
+            }
+        }
         val sessionRow = when (sessionKey) {
             null -> TextView(context).apply {
                 text = "${sessionSwitchLabel(cfg, isGroup)}\n（请先进入会话）"
@@ -555,7 +609,8 @@ object FloatController {
             }
             else -> toggleRow(sessionSwitchLabel(cfg, isGroup), sessionHint(cfg, sessionKey, isGroup), cfg.sessionListed(sessionKey, isGroup)) { checked ->
                 val ok = setSessionLocal(context, sessionKey, isGroup, checked)
-                if (ok) refreshBallColor() else toast("写入失败"); ok
+                if (ok) refreshPanel() else toast("写入失败")
+                ok
             }
         }
         root.addView(sessionRow)
@@ -613,8 +668,10 @@ object FloatController {
     }
 
     private fun roundIconDrawable(cfg: KuchiguseConfig, active: Boolean): android.graphics.drawable.Drawable {
+        val chat = ChatTarget.of(mCurrentSessionKey, currentIsGroup())
         val color = when {
-            !active -> 0xFFFF3B30.toInt()
+            chat != null && KuchiguseCore.pacing.pending(chat) -> 0xFFFF9500.toInt()
+            !active || cfg.styleFor(chat).originalOnly -> 0xFFFF3B30.toInt()
             cfg.themeColor != 0 -> cfg.themeColor
             else -> 0xFF34C759.toInt()
         }

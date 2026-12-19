@@ -273,7 +273,14 @@ data class KuchiguseConfig(
     val kaomojiProbability: Int = 20,
     val kaomojiMatchTone: Boolean = true,
     val kaomojiList: List<String> = KaomojiCatalog.faces,
+    val emotionalEnabled: Boolean = false,
+    val moodSuffixes: Map<Mood, String> = emptyMap(),
+    /** 0 秒关掉冷却，其余时长内只放行原概率的 cooldownPercent%。 */
+    val cooldownSeconds: Int = 0,
+    val cooldownPercent: Int = 20,
+    val chatStyles: Map<ChatTarget, ChatStyle> = emptyMap(),
 ) {
+    fun moodSuffix(mood: Mood): String = moodSuffixes[mood] ?: mood.defaultSuffix
 
     /** 这一类当前生效的那份名单。 */
     fun activeList(isGroup: Boolean): Set<String> = listIn(isGroup, listModeFor(isGroup))
@@ -468,6 +475,11 @@ data class KuchiguseConfig(
             .put("kaomojiProbability", kaomojiProbability)
             .put("kaomojiMatchTone", kaomojiMatchTone)
             .put("kaomojiList", JSONArray(kaomojiList))
+            .put("emotionalEnabled", emotionalEnabled)
+            .put("moodSuffixes", JSONObject().apply { moodSuffixes.forEach { (m, t) -> put(m.name, t) } })
+            .put("cooldownSeconds", cooldownSeconds)
+            .put("cooldownPercent", cooldownPercent)
+            .put("chatStyles", ChatStyle.encode(chatStyles))
             .put("ignoreEmoji", ignoreEmoji)
             .put("ignoreRandom", ignoreRandomLike)
             .put("hideSessionNumber", hideSessionNumber)
@@ -701,6 +713,17 @@ data class KuchiguseConfig(
                 kaomojiProbability = o.optInt("kaomojiProbability", DEFAULT.kaomojiProbability).coerceIn(0, 100),
                 kaomojiMatchTone = o.optBoolean("kaomojiMatchTone", DEFAULT.kaomojiMatchTone),
                 kaomojiList = readLines("kaomojiList", KaomojiCatalog.faces),
+                emotionalEnabled = o.optBoolean("emotionalEnabled", false),
+                moodSuffixes = buildMap {
+                    val entries = o.optJSONObject("moodSuffixes") ?: return@buildMap
+                    for (m in Mood.entries) {
+                        val value = (entries.opt(m.name) as? String)?.lineSequence()?.first()?.trim()
+                        if (!value.isNullOrEmpty()) put(m, value)
+                    }
+                },
+                cooldownSeconds = o.optInt("cooldownSeconds", 0).coerceIn(0, ChatStyle.MAX_COOLDOWN),
+                cooldownPercent = o.optInt("cooldownPercent", 20).coerceIn(0, 100),
+                chatStyles = ChatStyle.decode(o.optJSONArray("chatStyles")),
                 ignoreEmoji = o.optBoolean("ignoreEmoji", true),
                 ignoreRandomLike = o.optBoolean("ignoreRandom", true),
                 hideSessionNumber = o.optBoolean("hideSessionNumber", false),

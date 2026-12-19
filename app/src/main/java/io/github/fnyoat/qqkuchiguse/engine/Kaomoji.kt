@@ -24,6 +24,9 @@ internal object Kaomoji {
 
     internal fun moodOf(text: String): Mood {
         if ('？' in text || '?' in text) return Mood.CURIOUS
+        val plain = text.trimEnd { it.isWhitespace() || it in "！!。…～~，," }
+        if (plain.endsWith("吗") || plain.endsWith("么") || plain.endsWith("哪儿") ||
+            plain.endsWith("干嘛") || plain.endsWith("是不是") || plain.endsWith("怎么样")) return Mood.CURIOUS
         for ((mood, words) in cues) {
             for (word in words) {
                 val at = text.indexOf(word)

@@ -7,10 +7,13 @@ package io.github.fnyoat.qqkuchiguse.hook
 
 import android.app.Application
 import android.content.Context
+import android.os.SystemClock
 import android.util.Log
 import io.github.fnyoat.qqkuchiguse.ActProxy
 import io.github.fnyoat.qqkuchiguse.FloatController
 import io.github.fnyoat.qqkuchiguse.config.CaptionKind
+import io.github.fnyoat.qqkuchiguse.config.ChatTarget
+import io.github.fnyoat.qqkuchiguse.config.styleFor
 import io.github.fnyoat.qqkuchiguse.config.ConfigBridge
 import io.github.fnyoat.qqkuchiguse.config.KuchiguseConfig
 import io.github.fnyoat.qqkuchiguse.config.Scope
@@ -21,6 +24,7 @@ import io.github.fnyoat.qqkuchiguse.engine.cachedDraw
 import io.github.fnyoat.qqkuchiguse.hook.SessionTracker.isGroupChat
 import java.lang.reflect.Field
 import java.lang.reflect.Method
+import java.io.File
 
 /**
  * 两个风味（legacy 经典 API / modern 官方 libxposed API）共用的业务逻辑。
@@ -69,6 +73,9 @@ object KuchiguseCore {
     fun bind(app: Application, process: String) {
         hostApp = app
         processName = process
+        runCatching { ChatPacing.shared(File(app.cacheDir, "qqkuchiguse-window-v1"), isMainProcess()) }
+            .onSuccess { pacing = it }
+            .onFailure { Log.w(TAG, "Using process-local chat state", it) }
         if (process == ConfigBridge.HOST_PACKAGE) {
             ActProxy.registerOpenSettingsReceiver(app)
         }
@@ -81,6 +88,9 @@ object KuchiguseCore {
     fun isMainProcess(): Boolean = processName == ConfigBridge.HOST_PACKAGE
 
     fun app(): Application? = hostApp
+
+    @Volatile internal var pacing = ChatPacing()
+        private set
 
     @Volatile
     var sendCallbackSeen = false
@@ -99,22 +109,59 @@ object KuchiguseCore {
     fun applyToSendMsgArgs(args: List<Any?>, contact: Any? = null) {
         sendCallbackSeen = true
         if (args.size < 3) return
+        runCatching { handleSend(args, contact) }
+            .onFailure { Log.w(TAG, "Skipped message transformation: " + it.javaClass.simpleName) }
+    }
+
+    private fun handleSend(args: List<Any?>, contact: Any?) {
         val msgElements = args[2] as? java.util.ArrayList<*> ?: return
-        // effective()：把号码化之前写进名单的老 uid 条目换成号码，否则判定永远对不上。
-        val config = SessionKeys.effective(ConfigBridge.getCachedOrDefault())
-        if (!config.enabled) return
-        val isGroup = isGroupChat(contact)
-        val key = sessionKeyIfNeeded(config, contact)
-        val changes = rewriteElements(msgElements, config, config.enabledForSession(key, isGroup))
+        val base = ConfigBridge.getCachedOrDefault()
+        val window = pacing
+        if (!base.enabled && !window.hasState) return
+        val peer = contact ?: args[1]
+        val isGroup = isGroupChat(peer)
+        val key = if (window.hasState || base.cooldownSeconds > 0) canonicalSessionKey(peer)
+            else sessionKeyIfNeeded(base, peer)
+        val chat = ChatTarget.of(key, isGroup)
+        val config = SessionKeys.effective(base)
+        val id = (args[0] as? Number)?.toLong() ?: 0L
+        val changes = rewriteForChat(msgElements, config, chat, isGroup, id, SystemClock.elapsedRealtime(), window) {
+            if (isMainProcess()) FloatController.onOriginalSent(it)
+        }
         if (changes != null) app()?.let { StatisticsStore.record(it, changes, config.statsHourlyEnabled) }
+    }
+
+    /** 按整条消息决定一次，优先级为临时原文、常驻原文、名单、冷却、正文改写。 */
+    internal fun rewriteForChat(
+        elements: List<*>, base: KuchiguseConfig, chat: ChatTarget?, isGroup: Boolean,
+        messageId: Long, now: Long, window: ChatPacing = pacing, onConsumed: (ChatTarget) -> Unit = {},
+    ): RewriteCounts? {
+        if (elements.none { it != null }) return null
+        val cfg = base.styleFor(chat).applyTo(base)
+        val inScope = cfg.enabledForSession(chat?.key, chat?.isGroup ?: isGroup)
+        val cooldown = if (inScope) cfg.cooldownSeconds else 0
+        if (chat != null) {
+            val decision = window.decide(chat, messageId, now, cooldown, cfg.cooldownPercent, envelope = elements)
+            if (decision == ChatPacing.Decision.ORIGINAL) onConsumed(chat)
+            if (decision != ChatPacing.Decision.PASS) return null
+        }
+        val track = cfg.statisticsEnabled || (chat != null && cooldown > 0)
+        val changes = rewriteElements(elements, cfg, inScope, track, captionConfig = base) ?: return null
+        if (chat != null && cooldown > 0 && (changes.prefixes > 0 || changes.suffixes > 0)) {
+            window.onAffixed(chat, now)
+        }
+        return changes.takeIf { cfg.statisticsEnabled }
     }
 
     private class TextPart(val index: Int, val target: Any, val content: String)
 
     /** 必须先看完整消息再写入。QQ 可以把 @、命令和参数放在三个独立的元素里。 */
-    internal fun rewriteElements(elements: List<*>, config: KuchiguseConfig, inScope: Boolean): RewriteCounts? {
+    internal fun rewriteElements(
+        elements: List<*>, config: KuchiguseConfig, inScope: Boolean, track: Boolean = config.statisticsEnabled,
+        captionConfig: KuchiguseConfig = config,
+    ): RewriteCounts? {
         if (!config.enabled || elements.isEmpty()) return null
-        val anyCaption = (inScope || config.imageDescIgnoreScope) && CaptionKind.entries.any(config::captionEnabled)
+        val anyCaption = (inScope || captionConfig.imageDescIgnoreScope) && CaptionKind.entries.any(captionConfig::captionEnabled)
         if (!inScope && !anyCaption) return null
 
         val parts = ArrayList<TextPart>(elements.size)
@@ -136,7 +183,7 @@ object KuchiguseCore {
         var changes: RewriteCounts? = null
         for (part in parts) {
             if (config.scope == Scope.LAST_SENTENCE && part !== parts.last()) continue
-            val counts = if (config.statisticsEnabled) RewriteCounts() else null
+            val counts = if (track) RewriteCounts() else null
             val result = KuchiguseEngine.processElement(
                 part.content, config, allowKaomoji = part.index == elements.lastIndex, counts,
             ) ?: continue
@@ -149,7 +196,7 @@ object KuchiguseCore {
         }
         if (anyCaption) {
             val baseCache = HashMap<CaptionKind, String?>()
-            for (element in elements) applyImageDesc(element, config, baseCache)
+            for (element in elements) applyImageDesc(element, captionConfig, baseCache)
         }
         return changes
     }
@@ -400,7 +447,7 @@ object KuchiguseCore {
      * 「谁都不生效」，不能因为没 key 就当成放行。
      */
     private fun sessionKeyIfNeeded(config: KuchiguseConfig, contact: Any?): String? =
-        if (config.hasAnyList()) canonicalSessionKey(contact) else null
+        if (config.hasAnyList() || config.chatStyles.isNotEmpty()) canonicalSessionKey(contact) else null
 
     /**
      * 把一段文本按本模块的规则处理一遍，返回**加过口癖的版本**。供其它 Xposed 模块直接
@@ -422,9 +469,10 @@ object KuchiguseCore {
     fun processText(text: String, sessionKey: String? = null, isGroup: Boolean = false): String {
         if (text.isEmpty()) return text
         return runCatching {
-            val config = ConfigBridge.getCachedOrDefault()
-            if (!config.enabled) return@runCatching text
-            if (!SessionKeys.effective(config).enabledForSession(sessionKey, isGroup)) {
+            val base = SessionKeys.effective(ConfigBridge.getCachedOrDefault())
+            val chat = ChatTarget.of(sessionKey, isGroup)
+            val config = base.styleFor(chat).applyTo(base)
+            if (!config.enabledForSession(chat?.key, isGroup)) {
                 return@runCatching text
             }
             KuchiguseEngine.process(text, config) ?: text

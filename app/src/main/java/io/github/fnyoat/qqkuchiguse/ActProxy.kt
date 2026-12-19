@@ -26,6 +26,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
+import io.github.fnyoat.qqkuchiguse.config.ChatTarget
 import io.github.fnyoat.qqkuchiguse.config.ConfigBridge
 import io.github.fnyoat.qqkuchiguse.hook.Reflect
 import java.lang.reflect.InvocationHandler
@@ -75,11 +76,14 @@ object ActProxy {
     fun isProxyActivity(className: String?): Boolean =
         className == SETTINGS_ACTIVITY || className == LISTS_ACTIVITY
 
-    /**
-     * 从宿主 QQ 进程内的任意入口（QQ 原生设置页、聊天悬浮球齿轮、外部模块页唤醒）统一拉起模块设置页。
-     */
-    fun launchSettings(context: Context) {
+    const val STYLE_KEY = "io.github.fnyoat.qqkuchiguse.STYLE_KEY"
+    const val STYLE_GROUP = "io.github.fnyoat.qqkuchiguse.STYLE_GROUP"
+
+    /** 传入会话时从悬浮球直达风格编辑，其他入口打开首页。 */
+    @JvmOverloads
+    fun launchSettings(context: Context, chat: ChatTarget? = null) {
         val intent = Intent().setClassName(ConfigBridge.HOST_PACKAGE, SETTINGS_ACTIVITY)
+        if (chat != null) intent.putExtra(STYLE_KEY, chat.key).putExtra(STYLE_GROUP, chat.isGroup)
         if (context !is Activity) {
             intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }

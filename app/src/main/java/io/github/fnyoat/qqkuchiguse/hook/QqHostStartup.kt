@@ -41,6 +41,8 @@ internal object QqHostStartup : Application.ActivityLifecycleCallbacks {
             runCatching { installActivityHooks() }
                 .onFailure { Log.e(TAG, "settings activity hook failed", it) }
         }
+        if (!isMain) runCatching { ConfigBridge.watchHostChanges(app) }
+            .onFailure { Log.w(TAG, "config file observer unavailable", it) }
         runCatching { ConfigBridge.loadIntoCache(app) }
             .onSuccess { Log.i(TAG, "config loaded: enabled=${it.enabled} affixes=${it.affixes.size} scope=${it.scope}") }
             .onFailure { Log.w(TAG, "config preload failed", it) }
